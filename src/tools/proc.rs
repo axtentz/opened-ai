@@ -52,17 +52,28 @@ pub fn kill_tree(pid: u32) {
             .stderr(Stdio::null())
             .status();
     } else {
-        // Grupo de procesos (pgid == pid gracias a process_group(0)); fallback al pid simple.
-        let _ = std::process::Command::new("kill")
-            .args(["-9", &format!("-{}", pid)])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        let _ = std::process::Command::new("kill")
-            .args(["-9", &pid.to_string()])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        #[cfg(unix)]
+        kill_tree_unix(pid);
+    }
+}
+
+/// Señal directa por syscall (sin depender del binario `kill`, cuya sintaxis `kill -9 -PGID`
+/// varía entre procps/util-linux/busybox y llegó a no matar el grupo o a afectar procesos ajenos).
+/// Solo se mata el grupo si `pid` es líder de su propio grupo y ese grupo NO es el del harness.
+#[cfg(unix)]
+fn kill_tree_unix(pid: u32) {
+    let Ok(pid) = i32::try_from(pid) else { return };
+    if pid <= 1 {
+        return;
+    }
+    // SAFETY: getpgid/kill son syscalls sin efectos sobre la memoria del proceso.
+    unsafe {
+        let own_group = libc::getpgid(0);
+        let target_group = libc::getpgid(pid);
+        if target_group == pid && target_group != own_group {
+            libc::kill(-target_group, libc::SIGKILL);
+        }
+        libc::kill(pid, libc::SIGKILL);
     }
 }
 
@@ -196,4 +207,34 @@ mod tests {
         assert!(out.stdout.contains("line 5000"));
         assert!(out.stdout.len() < 4000);
     }
+
+    /// ¿Proceso vivo y no zombie? (Linux)
+    #[cfg(target_os = "linux")]
+    fn alive(pid: i32) -> bool {
+        match std::fs::read_to_string(format!("/proc/{}/stat", pid)) {
+            Ok(stat) => stat.rsplit(')').next().and_then(|r| r.split_whitespace().next()) != Some("Z"),
+            Err(_) => false,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn timeout_kills_grandchildren_but_never_foreign_processes() {
+        // Proceso ajeno en el MISMO grupo que el harness: debe sobrevivir siempre
+        let mut sibling = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let marker = std::env::temp_dir().join(format!("oai_gc_{}", std::process::id()));
+        let cmd = format!("sleep 30 & echo $! > {}; wait", marker.display());
+        let out = run(shell_command(&cmd), Duration::from_millis(800), 4096).await.unwrap();
+        assert!(out.timed_out);
+        let gc: i32 = std::fs::read_to_string(&marker).unwrap().trim().parse().unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        let gc_alive = alive(gc);
+        let sib_alive = sibling.try_wait().unwrap().is_none();
+        let _ = sibling.kill();
+        let _ = sibling.wait();
+        let _ = std::fs::remove_file(&marker);
+        assert!(!gc_alive, "el nieto debió morir con su grupo de procesos");
+        assert!(sib_alive, "un proceso ajeno al comando jamás debe recibir la señal");
+    }
 }
+
