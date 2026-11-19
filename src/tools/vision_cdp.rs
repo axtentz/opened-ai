@@ -1,3 +1,5 @@
+use crate::config::ServerConfig;
+use crate::tools::proc;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use regex::Regex;
@@ -5,8 +7,19 @@ use reqwest::Client;
 use serde_json::{json, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::Duration;
+
+const BROWSER_TIMEOUT: Duration = Duration::from_secs(45);
+
+/// Flags de Chrome headless. El sandbox del renderer se mantiene activo (el contenido es no
+/// confiable); solo se desactiva si `OPENED_AI_CHROME_NO_SANDBOX=1` (p. ej. dentro de Docker como root).
+fn browser_flags() -> Vec<&'static str> {
+    let mut f = vec!["--headless=new", "--disable-gpu", "--hide-scrollbars", "--no-first-run", "--disable-extensions"];
+    if std::env::var("OPENED_AI_CHROME_NO_SANDBOX").map(|v| v == "1").unwrap_or(false) {
+        f.push("--no-sandbox");
+    }
+    f
+}
 
 /// Herramienta `vision_inspect`:
 /// 1. Si `target` es una URL (`http://...`) o un archivo `.html` local, renderiza la página en
@@ -15,7 +28,8 @@ use std::time::Duration;
 /// 2. Si `target` es una imagen local (`.png`, `.jpg`, `.jpeg`, `.webp`), la carga directamente.
 /// 3. Codifica la captura en Base64 y consulta al modelo multimodal local (`qwen36-uncensored` con su `mmproj`)
 ///    a través de `llama-swap` (`http://127.0.0.1:8080/v1/chat/completions`).
-pub async fn tool_vision_inspect(args: &Value, workspace: &Path, server_base_url: &str) -> String {
+pub async fn tool_vision_inspect(args: &Value, workspace: &Path, server: &ServerConfig) -> String {
+    let server_base_url = server.base_url.as_str();
     let raw_target = args
         .get("target")
         .and_then(|v| v.as_str())
@@ -93,9 +107,9 @@ pub async fn tool_vision_inspect(args: &Value, workspace: &Path, server_base_url
         let _ = fs::create_dir_all(&screenshots_dir);
         let screenshot_file = screenshots_dir.join(format!("capture_{}.png", vp_label));
 
-        match capture_headless_screenshot(&target_url, width, height, &screenshot_file) {
+        match capture_headless_screenshot(&target_url, width, height, &screenshot_file).await {
             Ok(_) => {
-                let dom_metrics = inspect_dom_and_responsiveness(&target_url, &resolved_path);
+                let dom_metrics = inspect_dom_and_responsiveness(&target_url, &resolved_path).await;
                 (screenshot_file, dom_metrics)
             }
             Err(e) => {
@@ -136,6 +150,7 @@ pub async fn tool_vision_inspect(args: &Value, workspace: &Path, server_base_url
     // Consultar al modelo multimodal en llama-swap (:8080/v1/chat/completions)
     let vision_analysis = query_multimodal_llm(
         server_base_url,
+        &server.api_key,
         vision_model,
         custom_prompt,
         &dom_report,
@@ -168,9 +183,12 @@ fn find_browser_binary() -> Option<PathBuf> {
     } else {
         vec![
             "/usr/bin/google-chrome",
+            "/usr/bin/google-chrome-stable",
             "/usr/bin/chromium",
             "/usr/bin/chromium-browser",
             "/usr/bin/microsoft-edge",
+            "/snap/bin/chromium",
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
         ]
     };
 
@@ -183,7 +201,7 @@ fn find_browser_binary() -> Option<PathBuf> {
     None
 }
 
-fn capture_headless_screenshot(
+async fn capture_headless_screenshot(
     url: &str,
     width: u32,
     height: u32,
@@ -200,26 +218,19 @@ fn capture_headless_screenshot(
     let window_arg = format!("--window-size={},{}", width, height);
     let screenshot_arg = format!("--screenshot={}", out_png.display());
 
-    let output = Command::new(&browser)
-        .args([
-            "--headless=new",
-            "--disable-gpu",
-            "--hide-scrollbars",
-            "--no-sandbox",
-            "--allow-file-access-from-files",
-            "--virtual-time-budget=2500",
-            &window_arg,
-            &screenshot_arg,
-            url,
-        ])
-        .output()
+    let mut cmd = tokio::process::Command::new(&browser);
+    cmd.args(browser_flags())
+        .args(["--virtual-time-budget=2500", &window_arg, &screenshot_arg, url]);
+    let output = proc::run(cmd, BROWSER_TIMEOUT, 64 * 1024)
+        .await
         .map_err(|e| format!("Error ejecutando {:?}: {}", browser, e))?;
 
     if !out_png.exists() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stderr: String = output.stderr.lines().rev().take(5).collect::<Vec<_>>().join(" | ");
         return Err(format!(
-            "El navegador terminó (código {:?}) pero no generó {:?}. Detalle: {}",
-            output.status.code(),
+            "El navegador terminó (código {:?}{}) sin generar {:?}. Detalle: {}",
+            output.code,
+            if output.timed_out { ", timeout" } else { "" },
             out_png,
             stderr.trim()
         ));
@@ -229,21 +240,15 @@ fn capture_headless_screenshot(
 }
 
 /// Analiza el DOM/HTML y CSS para detectar métricas objetivas de responsiveness y accesibilidad
-fn inspect_dom_and_responsiveness(url: &str, local_path: &Path) -> String {
-    let raw_html = if local_path.exists() {
+async fn inspect_dom_and_responsiveness(url: &str, local_path: &Path) -> String {
+    let raw_html = if local_path.exists() && local_path.is_file() {
         fs::read_to_string(local_path).unwrap_or_default()
     } else if let Some(browser) = find_browser_binary() {
-        Command::new(browser)
-            .args([
-                "--headless=new",
-                "--disable-gpu",
-                "--no-sandbox",
-                "--dump-dom",
-                url,
-            ])
-            .output()
-            .ok()
-            .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+        let mut cmd = tokio::process::Command::new(browser);
+        cmd.args(browser_flags()).args(["--dump-dom", url]);
+        proc::run(cmd, BROWSER_TIMEOUT, 2 * 1024 * 1024)
+            .await
+            .map(|o| o.stdout)
             .unwrap_or_default()
     } else {
         String::new()
@@ -289,6 +294,7 @@ fn inspect_dom_and_responsiveness(url: &str, local_path: &Path) -> String {
 
 async fn query_multimodal_llm(
     server_base_url: &str,
+    api_key: &str,
     model: &str,
     prompt: &str,
     dom_telemetry: &str,
@@ -333,7 +339,11 @@ async fn query_multimodal_llm(
         "max_tokens": 1536
     });
 
-    match client.post(&endpoint).json(&payload).send().await {
+    let mut req = client.post(&endpoint).json(&payload);
+    if !api_key.trim().is_empty() {
+        req = req.bearer_auth(api_key.trim());
+    }
+    match req.send().await {
         Ok(resp) => {
             let status = resp.status();
             let body = resp.text().await.unwrap_or_default();

@@ -1,11 +1,12 @@
 use crate::config::HarnessConfig;
-use crate::core::client::{
-    parse_valid_tool_args, sanitize_tool_calls_for_storage, ChatMessage, LlamaClient,
-};
-use crate::core::loop_guard::{extract_tolerant_tool_calls, LoopGuard};
+use crate::core::client::{sanitize_tool_calls_for_storage, ChatMessage, LlamaClient};
+use crate::core::events::{self, AgentEvent};
+use crate::core::loop_guard::extract_tolerant_tool_calls;
+use crate::core::runtime::{estimate_tokens, AgentRunner, LlmParams};
+use crate::core::sandbox;
 use crate::core::subagent::{compact_ephemeral_history, run_disposable_subagent};
 use crate::interfaces::tui_hud;
-use crate::tools::{execute_local_tool, get_tools_schema, runtime_os_shell_hint};
+use crate::tools::{fsutil, get_tools_schema, runtime_os_shell_hint};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -14,8 +15,10 @@ use std::time::Instant;
 
 const MANAGER_SLOT_FILE: &str = "ti_manager_slot0.bin";
 const SESSION_STATE_FILE: &str = ".harness/manager_session.json";
+const SESSION_VERSION: u32 = 2;
 const STAGNATION_WARN_TURNS: usize = 5;
 const STAGNATION_HARD_STOP: usize = 10;
+const MAX_LENGTH_CONTINUATIONS: usize = 2;
 
 pub struct OrchestratorSummary {
     pub final_response: String,
@@ -24,18 +27,23 @@ pub struct OrchestratorSummary {
     pub subagents_invoked: usize,
 }
 
-/// Estado conversacional persistente del TI Manager (para mantener memoria entre turnos de `oai chat`
-/// y permitir reanudar sesiones con `/resume` desde `.harness/manager_session.json`).
+fn d_version() -> u32 {
+    1
+}
+
+/// Estado conversacional persistente del TI Manager (`/resume`, ACP `session/load`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OrchestratorSession {
+    #[serde(default = "d_version")]
+    pub version: u32,
     pub messages: Vec<ChatMessage>,
 }
 
 impl OrchestratorSession {
     pub fn new(config: &HarnessConfig, workspace: &Path) -> Self {
-        let system_prompt = build_manager_system_prompt(config, workspace);
         Self {
-            messages: vec![ChatMessage::system(system_prompt)],
+            version: SESSION_VERSION,
+            messages: vec![ChatMessage::system(build_manager_system_prompt(config, workspace))],
         }
     }
 
@@ -43,24 +51,34 @@ impl OrchestratorSession {
         workspace.join(SESSION_STATE_FILE)
     }
 
+    /// Carga la sesión guardada. Si el JSON está corrupto se aparta como `.corrupt-<ts>`
+    /// (antes se descartaba en silencio y se perdía).
     pub fn load_saved(workspace: &Path) -> Option<Self> {
         let path = Self::session_path(workspace);
-        let raw = fs::read_to_string(path).ok()?;
-        let session: Self = serde_json::from_str(&raw).ok()?;
-        if session.messages.is_empty() {
-            None
-        } else {
-            Some(session)
+        let raw = fs::read_to_string(&path).ok()?;
+        match serde_json::from_str::<Self>(&raw) {
+            Ok(s) if !s.messages.is_empty() => Some(s),
+            Ok(_) => None,
+            Err(e) => {
+                let ts = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let bak = path.with_extension(format!("corrupt-{}", ts));
+                let _ = fs::rename(&path, &bak);
+                tui_hud::push_notice(
+                    0,
+                    true,
+                    &format!("⚠️ Sesión corrupta ({}); respaldada en {}", e, bak.display()),
+                );
+                None
+            }
         }
     }
 
     pub fn save(&self, workspace: &Path) {
-        let path = Self::session_path(workspace);
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
         if let Ok(json_str) = serde_json::to_string_pretty(self) {
-            let _ = fs::write(path, json_str);
+            let _ = fsutil::atomic_write(&Self::session_path(workspace), json_str.as_bytes());
         }
     }
 
@@ -69,7 +87,9 @@ impl OrchestratorSession {
     }
 }
 
-fn build_manager_system_prompt(config: &HarnessConfig, workspace: &Path) -> String {
+/// System prompt del TI Manager (formato original): prompt de la config + entorno OS +
+/// regla anti-alucinación + workspace + memoria + roster completo (rol, modelo y tools).
+pub fn build_manager_system_prompt(config: &HarnessConfig, workspace: &Path) -> String {
     let mgr_prompt = config
         .agents
         .get("ti_manager")
@@ -95,7 +115,11 @@ fn build_manager_system_prompt(config: &HarnessConfig, workspace: &Path) -> Stri
     }
 
     let memory_path = workspace.join(".harness").join("MEMORY.md");
-    let memory_block = fs::read_to_string(&memory_path)
+    // Seguridad: la memoria del repo solo se inyecta si el usuario confió en el workspace
+    let memory_block = if !sandbox::workspace_trusted() {
+        String::new()
+    } else {
+        fs::read_to_string(&memory_path)
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
@@ -103,7 +127,8 @@ fn build_manager_system_prompt(config: &HarnessConfig, workspace: &Path) -> Stri
             let truncated: String = s.chars().take(1200).collect();
             format!("\n[MEMORIA DEL PROYECTO (.harness/MEMORY.md)]:\n{}\n", truncated)
         })
-        .unwrap_or_default();
+        .unwrap_or_default()
+    };
 
     format!(
         "{}\n{}\nRegla anti-alucinación en `delegate_subagent`: NO afirmes de memoria nombres exactos de variantes, métodos o breaking changes de dependencias; delega el archivo, el error real observado y pide verificar la API instalada en disco cuando falte un símbolo. Para ejecutar builds, tests o solo reportar errores SIN editar archivos, delega SIEMPRE a `qa_tester` (nunca a `semi_sr_dev`). Delega subtareas atómicas: máximo 1 archivo objetivo (o ≤5 errores) por delegate_subagent.\nWorkspace base: {}\n{}{}",
@@ -115,43 +140,64 @@ fn build_manager_system_prompt(config: &HarnessConfig, workspace: &Path) -> Stri
     )
 }
 
-/// Calcula y renderiza en consola una barra de avance leyendo checkboxes (`- [x]` / `- [ ]` o `✅` / `⬜`)
-/// de `.harness/PLAN.md` para ofrecer puntos de control visibles en misiones largas.
-pub fn format_plan_progress_bar(workspace: &Path) -> Option<String> {
-    let plan_path = workspace.join(".harness").join("PLAN.md");
-    let content = fs::read_to_string(plan_path).ok()?;
-
-    let mut done = 0usize;
-    let mut pending = 0usize;
+/// `(hechos, pendientes)` de `.harness/PLAN.md`.
+pub fn plan_counts(workspace: &Path) -> (usize, usize) {
+    let Ok(content) = fs::read_to_string(workspace.join(".harness").join("PLAN.md")) else {
+        return (0, 0);
+    };
+    let (mut done, mut pending) = (0, 0);
     for line in content.lines() {
         let t = line.trim();
         let lower = t.to_lowercase();
-        if lower.starts_with("- [x]") || t.contains("✅") {
+        if lower.starts_with("- [x]") || t.contains('✅') {
             done += 1;
-        } else if lower.starts_with("- [ ]") || t.contains("⬜") {
+        } else if lower.starts_with("- [ ]") || t.contains('⬜') {
             pending += 1;
         }
     }
+    (done, pending)
+}
 
+/// Entradas del plan para clientes ACP (`session/update` → `plan`).
+pub fn plan_entries(workspace: &Path) -> Vec<(String, bool)> {
+    let Ok(content) = fs::read_to_string(workspace.join(".harness").join("PLAN.md")) else {
+        return Vec::new();
+    };
+    content
+        .lines()
+        .filter_map(|line| {
+            let t = line.trim();
+            let lower = t.to_lowercase();
+            if lower.starts_with("- [x]") {
+                Some((t[5..].trim().to_string(), true))
+            } else if lower.starts_with("- [ ]") {
+                Some((t[5..].trim().to_string(), false))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+pub fn format_plan_progress_bar(workspace: &Path) -> Option<String> {
+    let (done, pending) = plan_counts(workspace);
     let total = done + pending;
     if total == 0 {
         return None;
     }
-
     let pct = (done * 100) / total;
     let filled = (done * 16) / total;
-    let bar = format!(
-        "{}{}",
-        "█".repeat(filled),
-        "░".repeat(16usize.saturating_sub(filled))
-    );
     Some(format!(
-        "📊 [Checkpoint PLAN.md: [{}] {}% ({}/{} hitos completados)]",
-        bar, pct, done, total
+        "📊 [PLAN.md: [{}{}] {}% ({}/{} hitos)]",
+        "█".repeat(filled),
+        "░".repeat(16usize.saturating_sub(filled)),
+        pct,
+        done,
+        total
     ))
 }
 
-/// Modo de un solo tiro (`lh run`, `lh mcp`, `lh acp`, `lh serve`): crea sesión nueva.
+/// Modo de un solo tiro (`oai run`, MCP, proxy): crea sesión nueva.
 pub async fn run_orchestrator(
     client: &LlamaClient,
     config: &HarnessConfig,
@@ -162,11 +208,9 @@ pub async fn run_orchestrator(
     run_orchestrator_with_session(&mut session, client, config, workspace, user_goal).await
 }
 
-/// Ejecuta el bucle principal del Agente Orquestador (`ti_manager`) reutilizando `session.messages`.
-/// - Si `max_iterations == 0`, corre sin límite fijo de turnos protegido por:
-///   1. Auto-compactación al superar `soft_limit_tokens`.
-///   2. Barra de avance + checkpoints en `.harness/PLAN.md`.
-///   3. Control anti-divagación (`STAGNATION_WARN_TURNS` / `STAGNATION_HARD_STOP`).
+/// Bucle principal del TI Manager reutilizando `session.messages`.
+/// Si `max_iterations == 0` no hay límite fijo; lo protegen la compactación, el presupuesto
+/// de contexto del runtime y el control anti-divagación.
 pub async fn run_orchestrator_with_session(
     session: &mut OrchestratorSession,
     client: &LlamaClient,
@@ -177,45 +221,44 @@ pub async fn run_orchestrator_with_session(
     let mgr_cfg = config
         .agents
         .get("ti_manager")
-        .context("El agente 'ti_manager' debe existir en config/config.yaml")?;
+        .context("El agente 'ti_manager' debe existir en la config")?;
 
     if session.messages.is_empty() {
         *session = OrchestratorSession::new(config, workspace);
     }
-
     session.messages.push(ChatMessage::user(format!(
         "Workspace activo: {}\n\nObjetivo del Usuario:\n{}",
         workspace.display(),
         user_goal
     )));
 
-    let tools_schema = get_tools_schema(&mgr_cfg.allowed_tools);
-    let mut loop_guard = LoopGuard::new(2);
+    let mut runner = AgentRunner::new(client, config, workspace, "ti_manager", mgr_cfg.allowed_tools.clone(), 0);
+    let params = LlmParams {
+        model: &mgr_cfg.model,
+        tools: Some(get_tools_schema(&mgr_cfg.allowed_tools)),
+        temperature: mgr_cfg.temperature,
+        max_tokens: mgr_cfg.max_tokens,
+        extra_body: mgr_cfg.effective_extra_body(),
+    };
+
     let mut total_ephemeral_tokens_saved = 0usize;
     let mut subagents_invoked = 0usize;
     let mut manager_prompt_tokens = 0usize;
     let mut turns_since_progress = 0usize;
     let mut consecutive_subagent_stalls = 0usize;
+    let mut continuations = 0usize;
+    let mut partial_answer = String::new();
 
     let unlimited = mgr_cfg.max_iterations == 0;
-    let max_label = if unlimited {
-        "∞ (Auto-Checkpoints + Anti-Divagación)".to_string()
-    } else {
-        mgr_cfg.max_iterations.to_string()
-    };
-
+    let max_label = if unlimited { "∞".to_string() } else { mgr_cfg.max_iterations.to_string() };
     let t_mgr = Instant::now();
     let mut speed_samples: Vec<f64> = Vec::new();
 
     tui_hud::sync_plan(workspace);
     tui_hud::set_mode_orchestrator(&mgr_cfg.model, mgr_cfg.max_iterations);
-    tui_hud::set_activity(format!("👔 TI Manager iniciando ({})", mgr_cfg.model));
+    tui_hud::push_group_header("👔", "TI MANAGER", &format!("{} · turnos {}", mgr_cfg.model, max_label));
 
-    tui_hud::push_group_header(
-        "👔",
-        "TI MANAGER",
-        &format!("{} · turnos {}", mgr_cfg.model, max_label),
-    );
+    let avg = |v: &[f64]| if v.is_empty() { 0.0 } else { v.iter().sum::<f64>() / v.len() as f64 };
 
     let mut step = 0usize;
     loop {
@@ -223,52 +266,35 @@ pub async fn run_orchestrator_with_session(
         if !unlimited && step > mgr_cfg.max_iterations {
             break;
         }
-
-        let turn_tag = if unlimited {
-            format!("{} (∞)", step)
-        } else {
-            format!("{}/{}", step, mgr_cfg.max_iterations)
-        };
+        let turn_tag = if unlimited { format!("{}", step) } else { format!("{}/{}", step, mgr_cfg.max_iterations) };
         tui_hud::set_activity(format!("👔 Pensando • Turno {}", turn_tag));
 
-        let resp = client
-            .chat_completion(
-                &mgr_cfg.model,
-                &session.messages,
-                Some(tools_schema.clone()),
-                mgr_cfg.temperature,
-                mgr_cfg.max_tokens,
-                config.context_budget.strip_historical_thinking,
-            )
-            .await?;
-
+        let resp = runner.call_llm(&mut session.messages, &params).await?;
         manager_prompt_tokens = resp.prompt_tokens + resp.completion_tokens;
         if resp.tokens_per_sec > 0.0 {
             speed_samples.push(resp.tokens_per_sec);
         }
         tui_hud::set_kv_and_speed(manager_prompt_tokens, resp.tokens_per_sec);
-
         if !resp.reasoning.trim().is_empty() {
             tui_hud::push_thinking(0, &format!("TI Manager t{}", step), &resp.reasoning);
         }
 
-        let tool_calls = extract_tolerant_tool_calls(&resp.content, &resp.tool_calls);
+        let tool_calls = extract_tolerant_tool_calls(&resp.content, &resp.tool_calls, &mgr_cfg.allowed_tools);
 
         if tool_calls.is_empty() {
-            session.messages.push(ChatMessage {
-                role: "assistant".to_string(),
-                content: Some(resp.content.clone()),
-                tool_calls: None,
-                tool_call_id: None,
-                name: None,
-            });
+            if resp.finish_reason == "length" && continuations < MAX_LENGTH_CONTINUATIONS {
+                continuations += 1;
+                partial_answer.push_str(&resp.content);
+                session.messages.push(ChatMessage::assistant(&resp.content));
+                session.messages.push(ChatMessage::user(
+                    "[SISTEMA]: tu respuesta se cortó por límite de tokens. Continúa exactamente donde quedaste.",
+                ));
+                continue;
+            }
+            let final_text = format!("{}{}", partial_answer, resp.content);
+            session.messages.push(ChatMessage::assistant(&resp.content));
             session.save(workspace);
 
-            let avg_tps = if speed_samples.is_empty() {
-                resp.tokens_per_sec
-            } else {
-                speed_samples.iter().sum::<f64>() / speed_samples.len() as f64
-            };
             tui_hud::sync_plan(workspace);
             tui_hud::set_activity("Esperando instrucción");
             tui_hud::push_group_footer(
@@ -278,132 +304,134 @@ pub async fn run_orchestrator_with_session(
                     "Completado · {} turnos · {:.1}s · {:.1} t/s · {} subagentes · +{} tk ahorrados",
                     step,
                     t_mgr.elapsed().as_secs_f64(),
-                    avg_tps,
+                    avg(&speed_samples),
                     subagents_invoked,
                     total_ephemeral_tokens_saved
                 ),
             );
+            events::emit(AgentEvent::Final { agent: "ti_manager".into(), text: final_text.clone() });
             return Ok(OrchestratorSummary {
-                final_response: resp.content,
+                final_response: final_text,
                 manager_prompt_tokens,
                 total_ephemeral_tokens_saved,
                 subagents_invoked,
             });
         }
 
-        let sanitized_calls = sanitize_tool_calls_for_storage(&tool_calls);
         session.messages.push(ChatMessage {
             role: "assistant".to_string(),
-            content: if resp.content.is_empty() {
-                None
-            } else {
-                Some(resp.content.clone())
-            },
-            tool_calls: Some(sanitized_calls),
+            content: if resp.content.is_empty() { None } else { Some(resp.content.clone()) },
+            tool_calls: Some(sanitize_tool_calls_for_storage(&tool_calls)),
             tool_call_id: None,
             name: None,
         });
+        // Guardar ya: si el proceso muere a mitad, `repair_tool_pairs` completa los resultados
+        session.save(workspace);
 
         let mut made_concrete_progress = false;
 
-        for tc in tool_calls {
+        for tc in &tool_calls {
             let tool_name = tc.function.name.as_str();
 
-            if let Err(err_msg) = parse_valid_tool_args(&tc.function.arguments) {
-                tui_hud::push_notice(0, true, &format!("⚠️ Tool `{}` truncada/inválida; solicitando reintento limpio.", tool_name));
-                session
-                    .messages
-                    .push(ChatMessage::tool_result(&tc.id, tool_name, err_msg));
-                session.save(workspace);
-                continue;
-            }
-
-            if let Err(guard_msg) = loop_guard.check_call(tool_name, &tc.function.arguments) {
-                session
-                    .messages
-                    .push(ChatMessage::tool_result(&tc.id, tool_name, guard_msg));
-                continue;
-            }
-
-            if tool_name == "delegate_subagent" {
-                let args = parse_valid_tool_args(&tc.function.arguments).unwrap_or_default();
+            if tool_name == "delegate_subagent" && mgr_cfg.allowed_tools.iter().any(|t| t == "delegate_subagent") {
+                let args: serde_json::Value = match crate::core::client::parse_valid_tool_args(&tc.function.arguments) {
+                    Ok(v) => v,
+                    Err(msg) => {
+                        session.messages.push(ChatMessage::tool_result(&tc.id, tool_name, msg));
+                        continue;
+                    }
+                };
+                if let Err(msg) = runner.loop_guard.check_call(tool_name, &tc.function.arguments) {
+                    session.messages.push(ChatMessage::tool_result(&tc.id, tool_name, msg));
+                    continue;
+                }
                 let target_agent = args["agent_name"]
                     .as_str()
                     .or_else(|| args["subagent"].as_str())
-                    .unwrap_or("semi_sr_dev");
-                let task_brief = args["task_brief"]
-                    .as_str()
-                    .or_else(|| args["task"].as_str())
-                    .or_else(|| args["prompt"].as_str())
-                    .or_else(|| args["instructions"].as_str())
-                    .or_else(|| args["description"].as_str())
-                    .unwrap_or("");
-                if task_brief.trim().is_empty() {
-                    let msg = "[ERROR delegate_subagent]: falta `task_brief` no vacío. Indica en <150 palabras el archivo objetivo y los cambios exactos.".to_string();
-                    session
-                        .messages
-                        .push(ChatMessage::tool_result(&tc.id, tool_name, msg));
-                    session.save(workspace);
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let task_brief = ["task_brief", "task", "prompt", "instructions", "description"]
+                    .iter()
+                    .find_map(|k| args[*k].as_str())
+                    .unwrap_or("")
+                    .to_string();
+                if target_agent.is_empty() || task_brief.trim().is_empty() {
+                    session.messages.push(ChatMessage::tool_result(
+                        &tc.id,
+                        tool_name,
+                        "[ERROR delegate_subagent]: falta `agent_name` o `task_brief` no vacío. Indica en <150 palabras el archivo objetivo y los cambios exactos.",
+                    ));
                     continue;
                 }
-                let context_hints = args["context_hints"].as_str();
+                let context_hints = args["context_hints"].as_str().map(|s| s.to_string());
 
                 tui_hud::set_activity(format!("💾 Guardando slot KV ({})…", mgr_cfg.model));
                 let _ = client.save_slot(&mgr_cfg.model, 0, MANAGER_SLOT_FILE).await;
                 tui_hud::set_activity(format!("🤖 Delegando → @{}", target_agent));
+                events::emit(AgentEvent::ToolStart {
+                    id: tc.id.clone(),
+                    agent: "ti_manager".into(),
+                    tool: tool_name.into(),
+                    title: format!("@{}: {}", target_agent, task_brief.chars().take(80).collect::<String>()),
+                    kind: "think",
+                    path: None,
+                });
+                let t_del = Instant::now();
 
-                let (tool_result_str, subagent_stalled, stall_preview) =
-                    match run_disposable_subagent(
-                        client,
-                        config,
-                        workspace,
-                        target_agent,
-                        task_brief,
-                        context_hints,
-                    )
-                    .await
-                    {
-                        Ok(report) => {
-                            subagents_invoked += 1;
-                            total_ephemeral_tokens_saved += report.ephemeral_tokens_discarded;
-                            tui_hud::add_saved_kv(report.ephemeral_tokens_discarded, 1);
-                            let completed = report.status == "COMPLETED";
-                            if completed {
-                                made_concrete_progress = true;
-                            }
-                            let preview: String =
-                                report.summary_deliverable.chars().take(260).collect();
-                            (report.to_compact_prompt_block(), !completed, preview)
-                        }
-                        Err(e) => {
-                            let err = format!(
-                                "[ERROR ejecutando subagente '{}']: {}",
-                                target_agent, e
-                            );
-                            (err.clone(), true, err)
-                        }
-                    };
+                let outcome = run_disposable_subagent(
+                    client,
+                    config,
+                    workspace,
+                    &target_agent,
+                    &task_brief,
+                    context_hints.as_deref(),
+                )
+                .await;
 
                 tui_hud::set_activity(format!("♻️ Restaurando slot KV ({})…", mgr_cfg.model));
                 let _ = client.restore_slot(&mgr_cfg.model, 0, MANAGER_SLOT_FILE).await;
                 tui_hud::sync_plan(workspace);
 
-                session.messages.push(ChatMessage::tool_result(
-                    &tc.id,
-                    tool_name,
-                    tool_result_str,
-                ));
+                let (result_text, stalled, preview, ok) = match outcome {
+                    Ok(report) => {
+                        subagents_invoked += 1;
+                        total_ephemeral_tokens_saved += report.ephemeral_tokens_discarded;
+                        tui_hud::add_saved_kv(report.ephemeral_tokens_discarded, 1);
+                        let progress = report.is_progress();
+                        if progress {
+                            made_concrete_progress = true;
+                        }
+                        // Un cambio de archivos invalida lecturas previas del manager
+                        runner.loop_guard.note_mutation();
+                        let preview: String = report.summary_deliverable.chars().take(260).collect();
+                        (report.to_compact_prompt_block(), !progress, preview, progress)
+                    }
+                    Err(e) => {
+                        let err = format!("[ERROR ejecutando subagente '{}']: {}", target_agent, e);
+                        (err.clone(), true, err, false)
+                    }
+                };
+                events::emit(AgentEvent::ToolEnd {
+                    id: tc.id.clone(),
+                    agent: "ti_manager".into(),
+                    tool: tool_name.into(),
+                    ok,
+                    ms: t_del.elapsed().as_millis(),
+                    preview: result_text.chars().take(600).collect(),
+                });
+                session.messages.push(ChatMessage::tool_result(&tc.id, tool_name, result_text));
 
-                if subagent_stalled {
+                if stalled {
                     consecutive_subagent_stalls += 1;
                     if consecutive_subagent_stalls >= 2 {
                         let question = format!(
-                            "@{target_agent} falló o agotó iteraciones {consecutive_subagent_stalls} veces seguidas. Último bloque:\n{stall_preview}\n\n¿Cómo deseas proceder?"
+                            "@{} falló o agotó iteraciones {} veces seguidas. Último bloque:\n{}\n\n¿Cómo deseas proceder?",
+                            target_agent, consecutive_subagent_stalls, preview
                         );
                         let options = vec![
                             "Dar pista exacta o firma de API para desbloquear".to_string(),
-                            "Saltar este submódulo y continuar con el siguiente de PLAN.md"
-                                .to_string(),
+                            "Saltar este submódulo y continuar con el siguiente de PLAN.md".to_string(),
                             "Revertir cambios recientes en este módulo".to_string(),
                             "Pausar aquí y revisar manualmente".to_string(),
                         ];
@@ -426,37 +454,52 @@ pub async fn run_orchestrator_with_session(
                     consecutive_subagent_stalls = 0;
                 }
                 session.save(workspace);
-            } else {
-                let (verb, target) = tui_hud::format_tool_target(tool_name, &tc.function.arguments);
-                tui_hud::set_activity(format!("👔 {} {} (Turno {})", verb, target, turn_tag));
-                tui_hud::push_action(0, verb, &target, &format!("turno {}", step));
-                let out = execute_local_tool(
-                    tool_name,
-                    &tc.function.arguments,
-                    workspace,
-                    config.context_budget.max_shell_output_chars,
-                    &config.server.base_url,
-                )
-                .await;
-                if tool_name == "update_plan"
-                    || tool_name == "git_checkpoint"
-                    || tool_name == "clarify"
-                {
-                    made_concrete_progress = true;
-                    tui_hud::sync_plan(workspace);
-                }
-                session
-                    .messages
-                    .push(ChatMessage::tool_result(&tc.id, tool_name, out));
+                continue;
             }
+
+            let plan_before = plan_counts(workspace);
+            let out = runner.run_tool(tc, &format!("turno {}", turn_tag)).await;
+            match tool_name {
+                "update_plan" if out.ok => {
+                    let after = plan_counts(workspace);
+                    // Solo cuenta como avance si se marcó un hito nuevo o se creó el plan
+                    if after.0 > plan_before.0 || (plan_before.0 + plan_before.1 == 0 && after.0 + after.1 > 0) {
+                        made_concrete_progress = true;
+                    }
+                    tui_hud::sync_plan(workspace);
+                    events::emit(AgentEvent::Plan { entries: plan_entries(workspace) });
+                }
+                "clarify" | "git_checkpoint" | "git_rollback" if out.ok => made_concrete_progress = true,
+                _ => {}
+            }
+            session.messages.push(ChatMessage::tool_result(&tc.id, tool_name, out.text));
         }
 
         if made_concrete_progress {
             turns_since_progress = 0;
-            session.save(workspace);
         } else {
             turns_since_progress += 1;
-            if turns_since_progress == STAGNATION_WARN_TURNS {
+            if turns_since_progress >= STAGNATION_HARD_STOP {
+                let bar_note = format_plan_progress_bar(workspace).unwrap_or_default();
+                session.save(workspace);
+                tui_hud::set_activity("Pausa anti-divagación");
+                tui_hud::push_group_footer(
+                    0,
+                    "!",
+                    &format!("Pausa anti-divagación · {} turnos · {:.1}s", step, t_mgr.elapsed().as_secs_f64()),
+                );
+                let text = format!(
+                    "⏸️ Control anti-divagación activado tras {} turnos sin registrar un nuevo hito concreto.\n{}\nRevisa `.harness/PLAN.md` y envía una instrucción puntual para continuar desde este checkpoint.",
+                    turns_since_progress, bar_note
+                );
+                events::emit(AgentEvent::Final { agent: "ti_manager".into(), text: text.clone() });
+                return Ok(OrchestratorSummary {
+                    final_response: text,
+                    manager_prompt_tokens,
+                    total_ephemeral_tokens_saved,
+                    subagents_invoked,
+                });
+            } else if turns_since_progress % STAGNATION_WARN_TURNS == 0 {
                 tui_hud::push_notice(
                     0,
                     true,
@@ -469,66 +512,66 @@ pub async fn run_orchestrator_with_session(
                     "[CONTROL DE AVANCE / ANTI-DIVAGACIÓN]: Llevas {} turnos consecutivos sin completar un subagente ni actualizar `.harness/PLAN.md`. NO sigas leyendo archivos repetidamente ni divagando: (1) actualiza `.harness/PLAN.md` con checkboxes `- [x]` / `- [ ]`, (2) delega una subtarea pequeña y concreta, o (3) entrega al usuario el reporte final con lo completado y lo pendiente.",
                     turns_since_progress
                 )));
-            } else if turns_since_progress >= STAGNATION_HARD_STOP {
-                let bar_note = format_plan_progress_bar(workspace).unwrap_or_default();
-                session.save(workspace);
-                tui_hud::sync_plan(workspace);
-                tui_hud::set_activity("Pausa anti-divagación");
-                let avg_tps = if speed_samples.is_empty() {
-                    0.0
-                } else {
-                    speed_samples.iter().sum::<f64>() / speed_samples.len() as f64
-                };
-                tui_hud::push_group_footer(
-                    0,
-                    "!",
-                    &format!(
-                        "Pausa anti-divagación · {} turnos · {:.1}s · {:.1} t/s",
-                        step,
-                        t_mgr.elapsed().as_secs_f64(),
-                        avg_tps
-                    ),
-                );
-                return Ok(OrchestratorSummary {
-                    final_response: format!(
-                        "⏸️ Control anti-divagación activado tras {} turnos sin registrar un nuevo hito concreto.\n{}\nRevisa `.harness/PLAN.md` y envía una instrucción puntual para continuar desde este checkpoint.",
-                        turns_since_progress, bar_note
-                    ),
-                    manager_prompt_tokens,
-                    total_ephemeral_tokens_saved,
-                    subagents_invoked,
-                });
             }
         }
+        session.save(workspace);
 
-        // Auto-compactación del TI Manager si supera soft_limit_tokens
+        // Compactación por umbral del manager (además del presupuesto duro del runtime)
         let compact_enabled = mgr_cfg.auto_compact_context.unwrap_or(true);
-        let threshold = mgr_cfg
-            .compact_threshold_tokens
-            .unwrap_or(config.context_budget.soft_limit_tokens);
-        if compact_enabled && resp.prompt_tokens >= threshold && session.messages.len() >= 6 {
+        let threshold = mgr_cfg.compact_threshold_tokens.unwrap_or(config.context_budget.soft_limit_tokens);
+        let current = resp.prompt_tokens.max(estimate_tokens(&session.messages));
+        if compact_enabled && current >= threshold && session.messages.len() >= 6 {
             let before_len = session.messages.len();
             compact_ephemeral_history(&mut session.messages);
             tui_hud::push_notice(
                 0,
                 false,
-                &format!(
-                    "· Auto-compactación TI Manager ({} tk >= {}): {} → {} mensajes",
-                    resp.prompt_tokens,
-                    threshold,
-                    before_len,
-                    session.messages.len()
-                ),
+                &format!("· Auto-compactación TI Manager ({} tk): {} → {} mensajes", current, before_len, session.messages.len()),
             );
             session.save(workspace);
         }
     }
 
     session.save(workspace);
+    let text = "Se alcanzó el número máximo de iteraciones del TI Manager.".to_string();
+    events::emit(AgentEvent::Final { agent: "ti_manager".into(), text: text.clone() });
     Ok(OrchestratorSummary {
-        final_response: "Se alcanzó el número máximo de iteraciones del TI Manager.".to_string(),
+        final_response: text,
         manager_prompt_tokens,
         total_ephemeral_tokens_saved,
         subagents_invoked,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manager_prompt_keeps_original_full_roster() {
+        let cfg: HarnessConfig = serde_yaml::from_str(
+            "agents:\n  ti_manager:\n    model: m\n    system_prompt: \"Eres el manager.\"\n    allowed_tools: [delegate_subagent]\n  explorer:\n    model: qwen-x\n    role: Explorador\n    allowed_tools: [read_file, search_code]\n",
+        )
+        .unwrap();
+        let p = build_manager_system_prompt(&cfg, Path::new("/tmp/ws"));
+        assert!(p.starts_with("Eres el manager."));
+        assert!(p.contains("- `explorer` (Explorador) [Modelo: qwen-x | Tools: read_file, search_code]"));
+        assert!(p.contains("Regla anti-alucinación"));
+        assert!(p.contains(crate::tools::runtime_os_shell_hint()));
+    }
+
+    #[test]
+    fn corrupt_session_is_backed_up_not_lost() {
+        let ws = std::env::temp_dir().join(format!("oai_sess_{}", std::process::id()));
+        fs::create_dir_all(ws.join(".harness")).unwrap();
+        fs::write(OrchestratorSession::session_path(&ws), "{ roto").unwrap();
+        assert!(OrchestratorSession::load_saved(&ws).is_none());
+        let backups: Vec<_> = fs::read_dir(ws.join(".harness"))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains("corrupt"))
+            .collect();
+        assert_eq!(backups.len(), 1);
+        let _ = fs::remove_dir_all(&ws);
+    }
 }

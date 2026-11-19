@@ -1,15 +1,16 @@
 use crate::config::HarnessConfig;
-use crate::core::client::{
-    parse_valid_tool_args, sanitize_tool_calls_for_storage, ChatMessage, LlamaClient,
-};
-use crate::core::loop_guard::{extract_tolerant_tool_calls, LoopGuard};
+use crate::core::checkpoint;
+use crate::core::client::{repair_tool_pairs, sanitize_tool_calls_for_storage, ChatMessage, LlamaClient};
+use crate::core::loop_guard::extract_tolerant_tool_calls;
 use crate::core::orchestrator::{
     format_plan_progress_bar, run_orchestrator_with_session, OrchestratorSession,
 };
+use crate::core::runtime::{AgentRunner, LlmParams};
+use crate::core::sandbox::{self, Approval, ApprovalRequest, PermissionMode};
 use crate::core::subagent::{compact_ephemeral_history, run_disposable_subagent};
 use crate::interfaces::tui_hud::{self, HudGuard};
 use crate::skills::{discover_skills, format_skills_catalog, match_triggered_skills};
-use crate::tools::{execute_local_tool, get_tools_schema, runtime_os_shell_hint};
+use crate::tools::{get_tools_schema, runtime_os_shell_hint};
 use crate::tools::vision_cdp::tool_vision_inspect;
 use crate::tools::web_rag::tool_web_rag;
 use anyhow::Result;
@@ -19,8 +20,31 @@ use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
+
+/// Aprobador interactivo: reutiliza la tarjeta de `clarify` de la TUI (o stdin en modo plano).
+pub fn interactive_approver() -> sandbox::ApproverFn {
+    Arc::new(|req: ApprovalRequest| {
+        Box::pin(async move {
+            let question = format!(
+                "🔐 @{} quiere ejecutar `{}`:\n{}\nMotivo de la consulta: {}",
+                req.agent, req.tool, req.subject, req.reason
+            );
+            let options = vec![
+                "Permitir una vez".to_string(),
+                "Permitir siempre en esta sesión".to_string(),
+                "Denegar".to_string(),
+            ];
+            let ans = tui_hud::request_clarification(&question, &options).await;
+            if ans.starts_with("[MODO NO INTERACTIVO]") || ans.starts_with("[Aclaración cancelada") {
+                return Approval::Deny;
+            }
+            sandbox::parse_approval_answer(&ans)
+        }) as std::pin::Pin<Box<dyn std::future::Future<Output = Approval> + Send>>
+    })
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ChatMode {
@@ -67,6 +91,7 @@ pub async fn run_interactive_chat(config: &HarnessConfig, workspace: &Path) -> R
         default_mgr_max_iters,
     );
     tui_hud::set_interactive_clarify_enabled(true);
+    sandbox::set_approver(Some(interactive_approver()));
 
     // Sondeo rápido inicial a llama-swap para iluminar el indicador del HUD y poblar `/model`
     refresh_model_picker_catalog(&client, config).await;
@@ -287,6 +312,9 @@ pub async fn run_interactive_chat(config: &HarnessConfig, workspace: &Path) -> R
 
                         tui_hud::cancel_clarification();
                         if cancelled {
+                            // Cerrar tool_calls huérfanas para que la sesión siga siendo válida
+                            ctx.session.messages = repair_tool_pairs(&ctx.session.messages);
+                            ctx.session.save(workspace);
                             tui_hud::push_notice(
                                 0,
                                 true,
@@ -704,6 +732,46 @@ async fn handle_local_command(
         return LocalCommandOutcome::Handled;
     }
 
+    if input == "/checkpoints" {
+        let list = checkpoint::list_checkpoints(workspace).await;
+        if list.is_empty() {
+            tui_hud::push_notice(0, true, "ℹ️ No hay checkpoints (¿no es un repo git?).");
+        } else {
+            let body: String = list
+                .iter()
+                .take(15)
+                .map(|(r, h, l)| format!("• {} {} · {}\n", h, l, r.trim_start_matches("refs/oai/checkpoints/")))
+                .collect();
+            tui_hud::push_card("🧷", "CHECKPOINTS", "más reciente primero", body.trim_end());
+        }
+        return LocalCommandOutcome::Handled;
+    }
+
+    if input == "/undo" || input.starts_with("/undo ") {
+        let target = input.strip_prefix("/undo").unwrap_or("").trim();
+        let msg = checkpoint::rollback(workspace, if target.is_empty() { None } else { Some(target) }).await;
+        tui_hud::push_notice(0, !msg.starts_with("[OK]"), &format!("↩️ {}", msg));
+        return LocalCommandOutcome::Handled;
+    }
+
+    if input == "/permissions" || input.starts_with("/permissions ") {
+        let arg = input.strip_prefix("/permissions").unwrap_or("").trim();
+        if let Some(m) = PermissionMode::parse(arg) {
+            sandbox::set_mode(m);
+            tui_hud::push_notice(0, false, &format!("🔐 Modo de permisos: `{}`", m.label()));
+        } else {
+            tui_hud::push_notice(
+                0,
+                false,
+                &format!(
+                    "🔐 Modo actual: `{}`. Uso: `/permissions auto|ask|read_only|yolo`",
+                    sandbox::mode().label()
+                ),
+            );
+        }
+        return LocalCommandOutcome::Handled;
+    }
+
     if input == "/status" {
         match client.list_models().await {
             Ok(models) => {
@@ -761,7 +829,7 @@ async fn execute_prompt_turn(
             "prompt": prompt
         });
         tui_hud::set_activity("👁️ Ejecutando /vision...");
-        let out = tool_vision_inspect(&args, workspace, &config.server.base_url).await;
+        let out = tool_vision_inspect(&args, workspace, &config.server).await;
         restore_hud_idle(&ctx.mode);
         tui_hud::push_card("👁️", "VISION INSPECT", target, &out);
         return;
@@ -775,7 +843,7 @@ async fn execute_prompt_turn(
             json!({ "query": q, "max_chars": 4500 })
         };
         tui_hud::set_activity("🌐 Ejecutando /rag...");
-        let out = tool_web_rag(&args).await;
+        let out = tool_web_rag(&args, &config.permissions.allowed_private_hosts).await;
         restore_hud_idle(&ctx.mode);
         tui_hud::push_card("🌐", "WEB RAG", q, &out);
         return;
@@ -1102,6 +1170,7 @@ const DIRECT_MODEL_TOOLS: &[&str] = &[
     "bg_logs",
     "bg_kill",
     "update_plan",
+    "git_rollback",
 ];
 
 fn build_direct_model_system_prompt(model_id: &str, workspace: &Path) -> String {
@@ -1152,27 +1221,20 @@ async fn run_direct_single_model_turn(
     history.push(ChatMessage::user(user_msg));
 
     let allowed: Vec<String> = DIRECT_MODEL_TOOLS.iter().map(|s| (*s).to_string()).collect();
-    let tools_schema = get_tools_schema(&allowed);
-    let mut loop_guard = LoopGuard::new(2);
+    let mut runner = AgentRunner::new(client, config, workspace, model_id, allowed.clone(), 0);
+    let params = LlmParams {
+        model: model_id,
+        tools: Some(get_tools_schema(&allowed)),
+        temperature: 0.3,
+        max_tokens: 4096.min(config.context_budget.max_context_tokens / 4),
+        extra_body: None,
+    };
     let t_turn = Instant::now();
 
     for step in 1..=DIRECT_MODEL_MAX_STEPS {
-        tui_hud::set_activity(format!(
-            "⚡ {} (Paso {}/{})",
-            model_id, step, DIRECT_MODEL_MAX_STEPS
-        ));
+        tui_hud::set_activity(format!("⚡ {} (Paso {}/{})", model_id, step, DIRECT_MODEL_MAX_STEPS));
 
-        let resp = match client
-            .chat_completion(
-                model_id,
-                history,
-                Some(tools_schema.clone()),
-                0.3,
-                4096,
-                config.context_budget.strip_historical_thinking,
-            )
-            .await
-        {
+        let resp = match runner.call_llm(history, &params).await {
             Ok(r) => r,
             Err(e) => {
                 if step == 1 {
@@ -1184,14 +1246,12 @@ async fn run_direct_single_model_turn(
             }
         };
 
-        let used = resp.prompt_tokens + resp.completion_tokens;
-        tui_hud::set_kv_and_speed(used, resp.tokens_per_sec);
-
+        tui_hud::set_kv_and_speed(resp.prompt_tokens + resp.completion_tokens, resp.tokens_per_sec);
         if !resp.reasoning.trim().is_empty() {
             tui_hud::push_thinking(0, model_id, &resp.reasoning);
         }
 
-        let tool_calls = extract_tolerant_tool_calls(&resp.content, &resp.tool_calls);
+        let tool_calls = extract_tolerant_tool_calls(&resp.content, &resp.tool_calls, &allowed);
 
         if tool_calls.is_empty() {
             history.push(ChatMessage::assistant(&resp.content));
@@ -1199,87 +1259,28 @@ async fn run_direct_single_model_turn(
             tui_hud::push_card(
                 "⚡",
                 &format!("RESPUESTA DIRECTA • {}", model_id),
-                &format!(
-                    "{} pasos · {:.1}s · {:.1} t/s",
-                    step,
-                    t_turn.elapsed().as_secs_f64(),
-                    resp.tokens_per_sec
-                ),
+                &format!("{} pasos · {:.1}s · {:.1} t/s", step, t_turn.elapsed().as_secs_f64(), resp.tokens_per_sec),
                 &resp.content,
             );
-
-            maybe_compact_direct_history(
-                history,
-                resp.prompt_tokens,
-                config.context_budget.soft_limit_tokens,
-            );
+            maybe_compact_direct_history(history, resp.prompt_tokens, config.context_budget.soft_limit_tokens);
             return;
         }
 
-        let sanitized_calls = sanitize_tool_calls_for_storage(&tool_calls);
         history.push(ChatMessage {
             role: "assistant".to_string(),
-            content: if resp.content.is_empty() {
-                None
-            } else {
-                Some(resp.content.clone())
-            },
-            tool_calls: Some(sanitized_calls),
+            content: if resp.content.is_empty() { None } else { Some(resp.content.clone()) },
+            tool_calls: Some(sanitize_tool_calls_for_storage(&tool_calls)),
             tool_call_id: None,
             name: None,
         });
 
-        for tc in tool_calls {
-            let tool_output = if let Err(err_msg) = parse_valid_tool_args(&tc.function.arguments) {
-                tui_hud::push_notice(
-                    0,
-                    true,
-                    &format!("⚠️ Tool `{}` truncada/inválida; reintentando.", tc.function.name),
-                );
-                err_msg
-            } else {
-                let (verb, target) = tui_hud::format_tool_target(&tc.function.name, &tc.function.arguments);
-                tui_hud::set_activity(format!(
-                    "⚡ {} ({}/{}) • {} {}",
-                    model_id, step, DIRECT_MODEL_MAX_STEPS, verb, target
-                ));
-                tui_hud::push_action(
-                    0,
-                    verb,
-                    &target,
-                    &format!("paso {}/{}", step, DIRECT_MODEL_MAX_STEPS),
-                );
-
-                match loop_guard.check_call(&tc.function.name, &tc.function.arguments) {
-                    Ok(()) => {
-                        execute_local_tool(
-                            &tc.function.name,
-                            &tc.function.arguments,
-                            workspace,
-                            config.context_budget.max_shell_output_chars,
-                            &config.server.base_url,
-                        )
-                        .await
-                    }
-                    Err(guard_msg) => {
-                        tui_hud::push_notice(0, true, &format!("⚠️ {}", guard_msg));
-                        guard_msg
-                    }
-                }
-            };
-
-            history.push(ChatMessage::tool_result(
-                &tc.id,
-                &tc.function.name,
-                tool_output,
-            ));
+        let step_label = format!("paso {}/{}", step, DIRECT_MODEL_MAX_STEPS);
+        for tc in &tool_calls {
+            let out = runner.run_tool(tc, &step_label).await;
+            history.push(ChatMessage::tool_result(&tc.id, &tc.function.name, out.text));
         }
 
-        maybe_compact_direct_history(
-            history,
-            resp.prompt_tokens,
-            config.context_budget.soft_limit_tokens,
-        );
+        maybe_compact_direct_history(history, resp.prompt_tokens, config.context_budget.soft_limit_tokens);
 
         if step == DIRECT_MODEL_MAX_STEPS {
             tui_hud::set_activity(format!("⚠️ Límite de pasos en `{}`", model_id));
@@ -1334,13 +1335,15 @@ fn print_welcome_card(config: &HarnessConfig, workspace: &Path) {
          • Presupuesto: {} tk max │ Soft limit: {} tk │ Strip <think>: {}\n\
          • Modos:       Instrucción libre → `ti_manager` │ `@agente <tarea>` → Subagente efímero\n\
          • Atajos UI:   `Ctrl+O` (o `/think`) expandir `<think>` │ Rueda / `PgUp` / `PgDn` scroll │ `Ctrl+C` cancelar/salir\n\
-         • Comandos:    `/help`, `/model`, `/plan`, `/resume`, `/agents`, `/skills`, `/vision`, `/rag`, `/status`, `/clear`, `/exit`",
+         • Permisos:    `{}` (cambia con `/permissions`) │ `/undo` revierte al último checkpoint\n\
+         • Comandos:    `/help`, `/model`, `/plan`, `/resume`, `/agents`, `/skills`, `/vision`, `/rag`, `/checkpoints`, `/undo`, `/status`, `/clear`, `/exit`",
         workspace.display(),
         config.server.base_url,
         cfg_src,
         config.context_budget.max_context_tokens,
         config.context_budget.soft_limit_tokens,
-        config.context_budget.strip_historical_thinking
+        config.context_budget.strip_historical_thinking,
+        sandbox::mode().label()
     );
     tui_hud::push_card("⚡", "OPENED-AI INTERACTIVE TUI", "Alternate Screen Activo", &body);
 }
@@ -1363,6 +1366,11 @@ NAVEGACIÓN, RAZONAMIENTO Y SESIÓN
   • /resume [instrucción]       → Reanuda `.harness/manager_session.json` (y ejecuta la instrucción si se incluye)
   • /clear                      → Limpia memoria del modo activo (y sesión guardada en modo Orquestador)
   • /exit  (o /quit)            → Sale del TUI restaurando la terminal intacta
+
+SEGURIDAD Y DESHACER
+  • /permissions [modo]         → auto (pregunta lo peligroso) · ask · read_only · yolo
+  • /checkpoints                → Lista los checkpoints Git automáticos (antes de cada subagente)
+  • /undo [ref]                 → Restaura el workspace al último checkpoint (o al indicado)
 
 INSPECCIÓN Y HERRAMIENTAS
   • /status                     → Comprueba conexión y modelos en `llama-swap`

@@ -1,6 +1,15 @@
 pub mod checkpoint;
 pub mod client;
+pub mod events;
 pub mod loop_guard;
 pub mod orchestrator;
+pub mod runtime;
+pub mod sandbox;
 pub mod subagent;
 
+/// Serializa corridas agénticas sobre el mismo workspace (proxy HTTP, MCP y ACP pueden recibir
+/// peticiones concurrentes; todas comparten slot KV, sesión y archivos).
+pub static RUN_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[cfg(test)]
+mod e2e_tests;

@@ -1,72 +1,219 @@
-use anyhow::Result;
+//! Checkpoints Git no intrusivos: capturan el working tree completo (incluidos archivos nuevos
+//! no rastreados) en un commit huérfano bajo `refs/oai/checkpoints/*`, sin tocar el índice,
+//! la rama ni el stash del usuario. `rollback` restaura el workspace a un checkpoint.
+
+use crate::tools::proc;
 use std::path::Path;
-use std::process::Command;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// Crea un snapshot silencioso en Git (`git stash create`) sin alterar el working tree.
-/// Si el directorio no es un repositorio Git o no tiene cambios, retorna `Ok(None)`.
-pub fn create_git_checkpoint(workspace: &Path, label: &str) -> Result<Option<String>> {
-    let out = Command::new("git")
-        .args(["stash", "create", label])
-        .current_dir(workspace)
-        .output();
+const GIT_TIMEOUT: Duration = Duration::from_secs(60);
+const REF_PREFIX: &str = "refs/oai/checkpoints";
+const KEEP_CHECKPOINTS: usize = 30;
+/// `.harness/` (sesión, trazas, logs) nunca se captura ni se revierte.
+const EXCLUDE: &str = ":(exclude).harness";
 
-    match out {
-        Ok(o) if o.status.success() => {
-            let commit_hash = String::from_utf8_lossy(&o.stdout).trim().to_string();
-            if commit_hash.is_empty() {
-                // Working tree limpio, devolvemos HEAD como punto de restauración
-                let head = Command::new("git")
-                    .args(["rev-parse", "HEAD"])
-                    .current_dir(workspace)
-                    .output()?;
-                if head.status.success() {
-                    let h = String::from_utf8_lossy(&head.stdout).trim().to_string();
-                    if !h.is_empty() {
-                        return Ok(Some(h));
-                    }
-                }
-                Ok(None)
-            } else {
-                // Guardamos una referencia en refs/harness/checkpoints/<timestamp>
-                let _ = Command::new("git")
-                    .args([
-                        "update-ref",
-                        &format!("refs/harness/last_checkpoint"),
-                        &commit_hash,
-                    ])
-                    .current_dir(workspace)
-                    .output();
-                Ok(Some(commit_hash))
-            }
-        }
-        _ => Ok(None),
+#[derive(Debug, Clone)]
+pub struct Checkpoint {
+    pub commit: String,
+    pub ref_name: String,
+}
+
+async fn git(workspace: &Path, args: &[&str], envs: &[(&str, &str)]) -> Option<String> {
+    let mut c = tokio::process::Command::new("git");
+    // Fidelidad byte a byte: sin conversión CRLF/LF (core.autocrlf=true es común en Windows)
+    c.args(["-c", "core.autocrlf=false", "-c", "core.safecrlf=false"])
+        .args(args)
+        .current_dir(workspace);
+    for (k, v) in envs {
+        c.env(k, v);
+    }
+    // Identidad fija para commit-tree (funciona aunque el usuario no tenga user.name configurado)
+    c.env("GIT_AUTHOR_NAME", "opened-ai")
+        .env("GIT_AUTHOR_EMAIL", "oai@localhost")
+        .env("GIT_COMMITTER_NAME", "opened-ai")
+        .env("GIT_COMMITTER_EMAIL", "oai@localhost");
+    let out = proc::run(c, GIT_TIMEOUT, 512 * 1024).await.ok()?;
+    if out.code == Some(0) {
+        Some(out.stdout.trim().to_string())
+    } else {
+        None
     }
 }
 
-/// Obtiene un resumen compacto (`git status -s` + `git diff --stat`) para el reporte del subagente
-pub fn get_git_diff_summary(workspace: &Path) -> String {
-    let stat = Command::new("git")
-        .args(["diff", "--stat", "--", "."])
-        .current_dir(workspace)
-        .output()
-        .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .unwrap_or_default();
+/// Crea un commit con el estado actual del workspace (índice temporal; el índice real no se toca).
+async fn snapshot_commit(workspace: &Path, label: &str) -> Option<String> {
+    git(workspace, &["rev-parse", "--show-toplevel"], &[]).await?;
+    let idx_rel = git(
+        workspace,
+        &["rev-parse", "--git-path", &format!("oai-index-{}", std::process::id())],
+        &[],
+    )
+    .await?;
+    let idx_path = if Path::new(&idx_rel).is_absolute() {
+        std::path::PathBuf::from(&idx_rel)
+    } else {
+        workspace.join(&idx_rel)
+    };
+    let idx = idx_path.to_string_lossy().to_string();
+    let env = [("GIT_INDEX_FILE", idx.as_str())];
 
-    let status = Command::new("git")
-        .args(["status", "--short", "--", "."])
-        .current_dir(workspace)
-        .output()
-        .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .unwrap_or_default();
+    let head = git(workspace, &["rev-parse", "--verify", "-q", "HEAD"], &[]).await;
+    let ok = match &head {
+        Some(_) => git(workspace, &["read-tree", "HEAD"], &env).await.is_some(),
+        None => git(workspace, &["read-tree", "--empty"], &env).await.is_some(),
+    };
+    let result = async {
+        if !ok {
+            return None;
+        }
+        git(workspace, &["add", "-A", "--", ".", EXCLUDE], &env).await?;
+        let tree = git(workspace, &["write-tree"], &env).await?;
+        let mut args = vec!["commit-tree", tree.as_str(), "-m", label];
+        if let Some(h) = &head {
+            args.push("-p");
+            args.push(h.as_str());
+        }
+        git(workspace, &args, &[]).await
+    }
+    .await;
+    let _ = std::fs::remove_file(&idx_path);
+    result
+}
+
+/// Crea un checkpoint persistente. `None` si no es un repo Git.
+pub async fn create_git_checkpoint(workspace: &Path, label: &str) -> Option<Checkpoint> {
+    let commit = snapshot_commit(workspace, label).await?;
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let slug: String = label
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+        .take(40)
+        .collect();
+    let ref_name = format!("{}/{}-{}", REF_PREFIX, ts, slug);
+    git(workspace, &["update-ref", &ref_name, &commit], &[]).await?;
+    prune_old(workspace).await;
+    Some(Checkpoint { commit, ref_name })
+}
+
+async fn prune_old(workspace: &Path) {
+    let Some(list) = git(
+        workspace,
+        &["for-each-ref", "--sort=-refname", "--format=%(refname)", REF_PREFIX],
+        &[],
+    )
+    .await
+    else {
+        return;
+    };
+    for r in list.lines().skip(KEEP_CHECKPOINTS) {
+        let _ = git(workspace, &["update-ref", "-d", r], &[]).await;
+    }
+}
+
+/// Lista checkpoints (más reciente primero): `(ref, commit_corto, etiqueta)`.
+pub async fn list_checkpoints(workspace: &Path) -> Vec<(String, String, String)> {
+    git(
+        workspace,
+        &[
+            "for-each-ref",
+            "--sort=-refname",
+            "--format=%(refname)|%(objectname:short)|%(contents:subject)",
+            REF_PREFIX,
+        ],
+        &[],
+    )
+    .await
+    .map(|s| {
+        s.lines()
+            .filter_map(|l| {
+                let mut p = l.splitn(3, '|');
+                Some((p.next()?.to_string(), p.next()?.to_string(), p.next().unwrap_or("").to_string()))
+            })
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+/// Restaura el workspace al checkpoint `target` (ref, hash o `None` = el más reciente):
+/// archivos creados después se eliminan, modificados/borrados se recuperan. No toca el índice.
+pub async fn rollback(workspace: &Path, target: Option<&str>) -> String {
+    let target_commit = match target.map(str::trim).filter(|t| !t.is_empty()) {
+        Some(t) => match git(workspace, &["rev-parse", "--verify", "-q", &format!("{}^{{commit}}", t)], &[]).await {
+            Some(c) => c,
+            None => return format!("[ERROR rollback]: checkpoint `{}` no existe.", t),
+        },
+        None => match list_checkpoints(workspace).await.first() {
+            Some((r, _, _)) => match git(workspace, &["rev-parse", r], &[]).await {
+                Some(c) => c,
+                None => return "[ERROR rollback]: no se pudo resolver el último checkpoint.".into(),
+            },
+            None => return "[INFO rollback]: no hay checkpoints en este repositorio.".into(),
+        },
+    };
+
+    // Estado actual (incluye no rastreados) para calcular qué cambió desde el checkpoint
+    let Some(current) = snapshot_commit(workspace, "oai-rollback-probe").await else {
+        return "[ERROR rollback]: no es un repositorio Git o no se pudo capturar el estado actual.".into();
+    };
+    let Some(diff) = git(
+        workspace,
+        &["diff", "--name-status", "--no-renames", "--relative", &target_commit, &current, "--", ".", EXCLUDE],
+        &[],
+    )
+    .await
+    else {
+        return "[ERROR rollback]: `git diff` falló.".into();
+    };
+
+    let mut removed = 0usize;
+    let mut restore: Vec<String> = Vec::new();
+    for line in diff.lines() {
+        let mut parts = line.splitn(2, '\t');
+        let (Some(status), Some(path)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        if status.starts_with('A') {
+            if std::fs::remove_file(workspace.join(path)).is_ok() {
+                removed += 1;
+            }
+        } else {
+            restore.push(path.to_string());
+        }
+    }
+    for chunk in restore.chunks(100) {
+        let mut args: Vec<&str> = vec!["restore", "--source", &target_commit, "--worktree", "--"];
+        args.extend(chunk.iter().map(|s| s.as_str()));
+        if git(workspace, &args, &[]).await.is_none() {
+            return format!(
+                "[ERROR rollback]: `git restore` falló (¿git < 2.23?). {} archivos pendientes.",
+                restore.len()
+            );
+        }
+    }
+    format!(
+        "[OK] Workspace restaurado a {} ({} archivos recuperados, {} archivos nuevos eliminados).",
+        &target_commit[..target_commit.len().min(10)],
+        restore.len(),
+        removed
+    )
+}
+
+/// Resumen compacto (`git status -s` + `git diff --stat`) acotado al workspace.
+pub async fn get_git_diff_summary(workspace: &Path) -> String {
+    let stat = git(workspace, &["diff", "--stat", "--", "."], &[]).await.unwrap_or_default();
+    let status = git(workspace, &["status", "--short", "--untracked-files=all", "--", "."], &[]).await.unwrap_or_default();
+    let status: String = status.lines().take(40).collect::<Vec<_>>().join("\n");
 
     if stat.is_empty() && status.is_empty() {
         "Sin cambios en archivos rastreados por Git.".to_string()
     } else if stat.is_empty() {
         status
     } else {
-        format!("{}\n{}", status, stat)
+        let stat_tail: String = stat.lines().rev().take(25).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
+        format!("{}\n{}", status, stat_tail)
     }
 }
 
@@ -74,65 +221,64 @@ pub fn get_git_diff_summary(workspace: &Path) -> String {
 mod tests {
     use super::*;
     use std::fs;
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::process::Command;
 
-    #[test]
-    fn git_diff_summary_scopes_to_workspace_subdirectory() {
+    fn init_repo(tag: &str) -> std::path::PathBuf {
         let base = std::env::temp_dir().join(format!(
-            "oai_checkpoint_scope_test_{}_{}",
+            "oai_ckpt_{}_{}_{}",
+            tag,
             std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos()
         ));
-        let _ = fs::remove_dir_all(&base);
-        let sub = base.join("cowork_mobile");
-        fs::create_dir_all(&sub).unwrap();
-
-        let run_git = |args: &[&str]| {
-            let out = Command::new("git")
-                .args(args)
-                .current_dir(&base)
-                .output()
-                .expect("git command should execute");
-            assert!(
-                out.status.success(),
-                "git {:?} failed: {}",
-                args,
-                String::from_utf8_lossy(&out.stderr)
-            );
+        fs::create_dir_all(&base).unwrap();
+        let run = |args: &[&str]| {
+            let out = Command::new("git").args(args).current_dir(&base).output().unwrap();
+            assert!(out.status.success(), "git {:?}: {}", args, String::from_utf8_lossy(&out.stderr));
         };
+        run(&["init", "-q"]);
+        run(&["config", "user.email", "t@e.com"]);
+        run(&["config", "user.name", "T"]);
+        fs::write(base.join("a.txt"), "v1\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "init"]);
+        base
+    }
 
-        run_git(&["init"]);
-        run_git(&["config", "user.email", "test@example.com"]);
-        run_git(&["config", "user.name", "Test User"]);
+    #[tokio::test]
+    async fn checkpoint_captures_untracked_and_rollback_restores() {
+        let ws = init_repo("rb");
+        fs::write(ws.join("a.txt"), "v2-dirty\n").unwrap();
+        fs::write(ws.join("keep_new.txt"), "creado antes del checkpoint\n").unwrap();
+        let ck = create_git_checkpoint(&ws, "pre-subagent").await.expect("checkpoint");
+        assert!(ck.ref_name.starts_with(REF_PREFIX));
 
-        fs::write(base.join("parent_file.txt"), "initial parent\n").unwrap();
-        fs::write(sub.join("child_file.txt"), "initial child\n").unwrap();
-        run_git(&["add", "."]);
-        run_git(&["commit", "-m", "initial commit"]);
+        // El "subagente" rompe cosas
+        fs::write(ws.join("a.txt"), "ROTO\n").unwrap();
+        fs::remove_file(ws.join("keep_new.txt")).unwrap();
+        fs::write(ws.join("basura.txt"), "x").unwrap();
 
-        // Cambios fuera del subdirectorio workspace no deben aparecer
-        fs::write(base.join("parent_file.txt"), "modified parent\n").unwrap();
-        fs::write(base.join("parent_untracked.txt"), "untracked parent\n").unwrap();
+        let msg = rollback(&ws, None).await;
+        assert!(msg.starts_with("[OK]"), "{}", msg);
+        assert_eq!(fs::read_to_string(ws.join("a.txt")).unwrap(), "v2-dirty\n");
+        assert!(ws.join("keep_new.txt").exists());
+        assert!(!ws.join("basura.txt").exists());
 
-        let summary_clean = get_git_diff_summary(&sub);
-        assert_eq!(summary_clean, "Sin cambios en archivos rastreados por Git.");
-        assert!(!summary_clean.contains("parent_file.txt"));
-        assert!(!summary_clean.contains("parent_untracked.txt"));
+        // El índice real del usuario no se tocó
+        let st = Command::new("git").args(["diff", "--cached", "--name-only"]).current_dir(&ws).output().unwrap();
+        assert!(String::from_utf8_lossy(&st.stdout).trim().is_empty());
+        let _ = fs::remove_dir_all(&ws);
+    }
 
-        // Cambios dentro del subdirectorio sí deben aparecer, sin filtrar los del padre
-        fs::write(sub.join("child_file.txt"), "modified child\n").unwrap();
-        fs::write(sub.join("child_untracked.txt"), "untracked child\n").unwrap();
-
-        let summary_scoped = get_git_diff_summary(&sub);
-        assert!(summary_scoped.contains("child_file.txt"));
-        assert!(summary_scoped.contains("child_untracked.txt"));
-        assert!(!summary_scoped.contains("parent_file.txt"));
-        assert!(!summary_scoped.contains("parent_untracked.txt"));
-
+    #[tokio::test]
+    async fn git_diff_summary_scopes_to_workspace_subdirectory() {
+        let base = init_repo("scope");
+        let sub = base.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(base.join("a.txt"), "modified parent\n").unwrap();
+        assert_eq!(get_git_diff_summary(&sub).await, "Sin cambios en archivos rastreados por Git.");
+        fs::write(sub.join("child.txt"), "nuevo\n").unwrap();
+        let s = get_git_diff_summary(&sub).await;
+        assert!(s.contains("child.txt") && !s.contains("a.txt"), "{}", s);
         let _ = fs::remove_dir_all(&base);
     }
 }
-

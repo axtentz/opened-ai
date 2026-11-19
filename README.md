@@ -1,10 +1,12 @@
-# ⚡ Opened-AI (`oai`): Agentic Harness for Local MoE & OpenAI-Compatible LLMs
+# ⚡ Opened-AI (`oai`): harness agéntico para LLMs locales
 
-**Opened-AI** (`oai`) es un motor de orquestación agéntica minimalista y de alto rendimiento escrito en **Rust**, diseñado para operar de forma confiable sobre **LLMs locales** (especialmente modelos MoE y densos cuantizados con `ik_llama.cpp` / `llama.cpp` + `llama-swap`, o cualquier endpoint compatible con la API de OpenAI) bajo presupuestos de contexto acotados (**16K–64K tokens**).
+**Opened-AI** (`oai`) es un harness agéntico escrito en **Rust** (un binario de ~10 MB) para trabajar con **LLMs locales**: modelos MoE y densos cuantizados servidos con `ik_llama.cpp` / `llama.cpp` + `llama-swap`, o cualquier endpoint compatible con OpenAI. Está pensado para ventanas de contexto acotadas, de **16K a 64K tokens**.
 
-A diferencia de los harnesses pensados para APIs en la nube de 128K–200K tokens, **Opened-AI** implementa una arquitectura **Jerárquica Secuencial de Contexto Desechable (*Sequential Disposable Subagent Architecture*)**:
-- Un agente principal (**TI Manager**) planifica y coordina manteniendo su contexto compacto.
-- Los **subagentes especializados** ejecutan exploración, edición, pruebas, investigación web (RAG) e inspección visual en ventanas de contexto **efímeras y desechables**, devolviendo únicamente un resumen estructurado con los cambios y resultados.
+Los harnesses pensados para APIs en la nube asumen ventanas de 128K–200K tokens. Opened-AI sigue otra arquitectura: **subagentes secuenciales con contexto desechable**.
+- Un agente principal, el **TI Manager**, planifica y coordina. Su prompt conserva las reglas completas y ve el roster de cada subagente (rol, modelo y herramientas) para decidir a quién delega y por qué; su contexto se mantiene limpio porque el trabajo pesado ocurre en los subagentes.
+- Los **subagentes especializados** exploran, editan, prueban, investigan en la web e inspeccionan interfaces visualmente. Cada uno trabaja en una ventana **efímera** y devuelve un reporte compacto con estado verificable, cambios Git y un checkpoint para deshacer.
+
+Se integra en tu entorno de cinco formas: **TUI**, **MCP**, **ACP**, **proxy OpenAI** y **CLI one-shot**.
 
 ---
 
@@ -12,235 +14,310 @@ A diferencia de los harnesses pensados para APIs en la nube de 128K–200K token
 
 ### Linux / macOS
 ```bash
-git clone https://github.com/TU_USUARIO/opened-ai.git
+git clone https://github.com/axtentz/opened-ai.git
 cd opened-ai
-chmod +x install.sh
 ./install.sh --server <SERVER_HOST_OR_IP>
 ```
 
 ### Windows (PowerShell)
 ```powershell
-git clone https://github.com/TU_USUARIO/opened-ai.git
+git clone https://github.com/axtentz/opened-ai.git
 cd opened-ai
 .\install.ps1 -ServerHost <SERVER_HOST_OR_IP>
 ```
 
-### Compilación manual desde fuente
+### Desde fuente
 ```bash
-cargo build --release
-# El binario queda en target/release/oai (o target/release/oai.exe en Windows)
+cargo build --release   # target/release/oai(.exe)
+oai status              # config cargada, permisos, coste del prompt del TI Manager y modelos del servidor
 ```
 
 ---
 
-## 1. ¿Por qué Opened-AI para LLMs Locales?
-
-Al ejecutar modelos locales en GPUs de consumo (8–16 GB VRAM con offloading parcial de expertos MoE a RAM), los harnesses tradicionales suelen degradar la latencia y la precisión:
+## 1. ¿Por qué Opened-AI para LLMs locales?
 
 | Enfoque tradicional | Limitación en LLMs locales | Solución en **Opened-AI** |
 | :--- | :--- | :--- |
-| **System prompts masivos (6K–11K tokens)** | Consumen gran parte de la ventana antes del primer turno y rompen el *Prefix Caching*. | **System Prompt compacto** y esquemas de herramientas planos. |
-| **Hilos monolíticos acumulativos** | Acumulan salidas completas de consola, archivos y `<think>`, saturando el contexto y provocando alucinaciones. | **Contextos desechables por subtarea:** el ruido muere con el subagente; el TI Manager solo recibe el resumen. |
-| **Ejecución paralela en un solo nodo** | Multiplica el consumo de KV Cache y VRAM al abrir varios slots simultáneos. | **Ejecución secuencial (`--parallel 1`)** con soporte de `save/restore` de slots (`/slots`). |
+| System prompts de 6K–11K tokens | Consumen la ventana antes del primer turno | Prompt base del TI Manager de ~2.2K tokens (system + tools) con reglas y roster completos (`oai status` muestra cuánto ocupa) y esquemas de tools planos |
+| Hilos monolíticos acumulativos | Salidas de consola, archivos y `<think>` saturan el contexto | Contexto desechable por subtarea; el manager solo recibe el reporte |
+| Ejecución paralela en un solo nodo | Multiplica KV Cache y VRAM | Ejecución secuencial con `save/restore` de slots (`/slots`) |
+| Contexto que desborda `n_ctx` | El servidor responde 400 y la misión muere | Presupuesto **antes** de cada llamada (recorte de salidas antiguas + compactación) y reintento tras desborde |
 
 ---
 
-## 2. Arquitectura: TI Manager + Subagentes Efímeros
+## 2. Arquitectura: TI Manager + subagentes efímeros
 
 ```mermaid
 flowchart TD
-    User(["Usuario (CLI / TUI / IDE)"]) -->|"Requerimiento o Bug"| TIManager
+    User(["Usuario (TUI / IDE vía ACP o MCP / CLI)"]) -->|"Requerimiento o bug"| TIManager
 
-    subgraph PersistentContext["Contexto Persistente (Limpio y Compacto)"]
-        TIManager["TI Manager (Orquestador Principal)<br/>- Planifica hitos en .harness/PLAN.md<br/>- Delega subtareas acotadas y evalúa resultados"]
+    subgraph PersistentContext["Contexto persistente (compacto)"]
+        TIManager["TI Manager<br/>- Plan en .harness/PLAN.md<br/>- Delega subtareas atómicas<br/>- Evalúa estados verificables"]
     end
 
-    TIManager -->|"1. Delega secuencialmente<br/>(Task Brief + Hints)"| Dispatcher["Subagent Dispatcher & Context Isolator"]
+    TIManager -->|"delegate_subagent"| Dispatcher["Runtime: presupuesto de contexto · loop guard · sandbox · permisos"]
 
-    subgraph DisposableContexts["Contextos Efímeros y Desechables (Se destruyen al terminar)"]
+    subgraph DisposableContexts["Contextos efímeros (se destruyen al terminar)"]
         direction LR
-        Explorer["code_explorer<br/>Mapea dependencias, grep, lectura acotada"]
-        Dev["semi_sr_dev<br/>Implementa y refactoriza (apply_diff / write_file)"]
-        QA["qa_tester<br/>Ejecuta builds/tests y analiza errores"]
-        WebRAG["web_researcher<br/>Búsqueda web y extracción Markdown"]
-        VisionUI["frontend_inspector<br/>Inspección CDP + Visión multimodal"]
+        Explorer["explorer"]
+        Dev["semi_sr_dev"]
+        QA["qa_tester"]
+        WebRAG["web_researcher"]
+        VisionUI["frontend_inspector"]
     end
 
-    Dispatcher --> Explorer
-    Dispatcher --> Dev
-    Dispatcher --> QA
-    Dispatcher --> WebRAG
-    Dispatcher --> VisionUI
+    Dispatcher --> Explorer & Dev & QA & WebRAG & VisionUI
+    Explorer & Dev & QA & WebRAG & VisionUI -->|"Reporte: estado · cambios Git · checkpoint · entregable"| TIManager
 
-    Explorer & Dev & QA & WebRAG & VisionUI -->|"2. Retorna SOLO resumen compacto<br/>(Estado, git diff --stat, entregable / síntesis)"| TIManager
-
-    subgraph LocalEngine["Backend Local OpenAI-Compatible (ej. llama-swap :8080)"]
-        LlamaSwap["llama-swap / Router (:8080)"] --> LlamaServer["llama.cpp / ik_llama.cpp<br/>- KV Cache cuantizada (-ctk q8_0 -ctv q4_0)<br/>- Offload selectivo VRAM/RAM (-ngl / -ot)<br/>- Slot Save/Restore (/slots)"]
+    subgraph LocalEngine["Backend OpenAI-compatible (ej. llama-swap :8080)"]
+        LlamaSwap["llama-swap"] --> LlamaServer["llama.cpp / ik_llama.cpp<br/>KV cuantizada · offload VRAM/RAM · /slots"]
     end
 
-    TIManager <-->|"API OpenAI / Slots"| LlamaSwap
-    DisposableContexts <-->|"API OpenAI + Vision"| LlamaSwap
+    TIManager <--> LlamaSwap
+    DisposableContexts <--> LlamaSwap
 ```
 
-### 2.1. Metodología de Slot-Swap y Contexto Efímero (Disco ↔ VRAM)
-
-Para ejecutar múltiples modelos especializados en una sola GPU local sin multiplicar la VRAM ni perder el hilo del orquestador:
+### 2.1. Slot-swap y contexto efímero
 
 ```mermaid
 sequenceDiagram
-    participant Mgr as TI Manager (Orquestador)
-    participant Harness as Opened-AI Core (oai)
-    participant Swap as llama-swap / llama-server
-    participant Disk as Disco (Slot Binario)
-    participant Sub as Subagente Local
+    participant Mgr as TI Manager
+    participant Harness as oai
+    participant Swap as llama-swap
+    participant Sub as Subagente
 
-    Mgr->>Harness: Decide delegar subtarea (delegate_subagent)
+    Mgr->>Harness: delegate_subagent
     Harness->>Swap: POST /upstream/{modelo_mgr}/slots/0?action=save
-    Swap->>Disk: Serializa KV Cache del TI Manager (ti_manager_slot.bin)
-    Harness->>Swap: Cambia al modelo del subagente (hot-swap si difiere)
-    Note over Sub: Contexto efímero limpio desde 0 tokens
-    Sub->>Swap: Ejecuta lectura, ediciones y validaciones
-    Sub-->>Harness: Retorna resumen compacto + git diff --stat
-    Note over Sub: El contexto del subagente se descarta por completo
-    Harness->>Swap: Vuelve al modelo del TI Manager
-    Harness->>Swap: POST /upstream/{modelo_mgr}/slots/0?action=restore
-    Disk-->>Swap: Restaura KV Cache del TI Manager sin recalcular prefill
-    Harness-->>Mgr: Inyecta reporte compacto y continúa al siguiente hito
+    Harness->>Harness: git checkpoint (refs/oai/checkpoints/*)
+    Harness->>Swap: hot-swap al modelo del subagente (si difiere)
+    Sub->>Swap: herramientas en ventana limpia
+    Harness->>Harness: verify_command (si editó)
+    Sub-->>Harness: reporte compacto + estado
+    Harness->>Swap: POST .../slots/0?action=restore
+    Harness-->>Mgr: reporte (~200 tk)
 ```
 
-1. **Congelación a disco (`save_slot`):** antes de delegar, `oai` guarda el estado binario de la KV Cache del `TI Manager` en disco.
-2. **Swap de modelo y contexto desde cero:** `llama-swap` descarga el modelo del orquestador y carga el modelo del subagente (si usa otro perfil); el subagente arranca con su ventana efímera limpia, sin arrastrar el historial del manager.
-3. **Descarte total del ruido:** al terminar (o alcanzar `max_iterations` con `[SÍNTESIS POST-LÍMITE]`), toda la conversación intermedia del subagente se destruye y **no** contamina la ventana del `TI Manager`.
-4. **Restauración instantánea (`restore_slot`):** al regresar al modelo del orquestador, `oai` recarga el slot desde disco evitando re-evaluar el prefijo completo de conversación.
+### 2.2. Capturas de la TUI (`oai chat`)
 
-### 2.2. Capturas de la Sesión TUI (`oai chat`)
+> Guarda tus PNG en [`docs/images/`](docs/images/README.md) con estos nombres:
 
-> Para mostrar tus capturas en GitHub, guarda tus PNG en [`docs/images/`](docs/images/README.md) con estos nombres:
-
-#### Vista general del TUI y seguimiento de plan
 ![Opened-AI TUI Orchestrator](docs/images/tui-orchestrator.png)
-
-#### Delegación de la capa de orquesta hacia subagentes locales
 ![Opened-AI Subagent Delegation](docs/images/tui-subagent-delegation.png)
 
 ---
 
-## 3. Roles de Agentes
+## 3. Agentes
 
-### 3.1. Agente Principal: `ti_manager`
-* **Responsabilidad:** dividir el objetivo en hitos verificables dentro de `.harness/PLAN.md`, delegar tareas pequeñas y concretas a los subagentes, y validar avances reales antes de pasar al siguiente hito.
-* **Control de avance:** incluye chequeos anti-divagación cuando encadena turnos sin progreso concreto y mantiene la sesión persistente en `.harness/manager_session.json` (reanudable con `/resume`).
+### 3.1. `ti_manager`
+Divide el objetivo en hitos dentro de `.harness/PLAN.md`, delega una subtarea atómica a la vez y valida cada reporte. El historial persiste en `.harness/manager_session.json` (`/resume`). Las escrituras son atómicas, y si el archivo se corrompe se respalda en vez de perderse.
 
-### 3.2. Subagentes Especializados (Contexto Desechable)
+**Control de avance real.** Solo cuenta como avance un subagente con estado `COMPLETED`/`COMPLETED_VERIFIED`, o un hito nuevo marcado en el plan. Reescribir el plan sin marcar nada no cuenta. Tras 5 turnos sin avance, el harness le pide al manager que se reenfoque. Tras 10 se pausa con un checkpoint. Si un subagente falla dos veces seguidas, escala al usuario.
 
-| Subagente | Rol | Herramientas principales | Resultado retornado |
-| :--- | :--- | :--- | :--- |
-| **`code_explorer`** | Explorador de código | `find_files`, `list_files`, `grep_search`, `read_file` | Rutas, líneas clave y contratos encontrados. |
-| **`semi_sr_dev`** | Implementador / Refactor | `read_file`, `apply_diff`, `write_file`, `shell_exec`, `find_files`, `grep_search` | Cambios aplicados, validación y `git diff --stat`. |
-| **`qa_tester`** | QA y Verificador | `shell_exec`, `read_file`, `bg_process`, `grep_search` | `PASS/FAIL`, causa raíz y salida compacta. |
-| **`web_researcher`** | Investigador Web RAG | `web_rag`, `read_file` | Síntesis técnica y fragmentos de documentación. |
-| **`frontend_inspector`** | Auditor Visual UI | `vision_inspect`, `bg_process`, `read_file` | Diagnóstico visual por viewport y errores de consola. |
-| **`security_auditor`** | Auditoría Técnica | `read_file`, `shell_exec`, `grep_search` | Hallazgos de seguridad, cuellos de botella y parches. |
+### 3.2. Subagentes
 
----
+| Subagente | Rol | Herramientas principales |
+| :--- | :--- | :--- |
+| `explorer` | Mapa de código (solo lectura) | `list_files`, `find_files`, `search_code`, `read_file` |
+| `software_architect` | Diseño y auditoría de arquitectura | lectura + `write_file` para ADRs, `vision_inspect` |
+| `semi_sr_dev` | Implementación / refactor | `read_file`, `apply_diff`, `write_file`, `shell_exec`, `bg_*` |
+| `qa_tester` | Builds, tests, diagnóstico | `shell_exec`, `bg_*`, lectura |
+| `web_researcher` | Documentación web | `web_rag` |
+| `frontend_inspector` | Auditoría visual | `vision_inspect`, `bg_*` |
+| `security_auditor` | Auditoría OWASP/CWE | lectura + `shell_exec` |
 
-## 4. Capacidades Nucleares y Guardas de Estabilidad
+**Estados del reporte**
 
-1. **Edición quirúrgica (`apply_diff` + `write_file`) y normalización de rutas:**
-   * Soporta bloques `SEARCH/REPLACE` con *fuzzy matching* tolerante a indentación y diagnósticos estáticos inmediatos tras editar (`diagnostics.rs`).
-   * Normaliza prefijos redundantes del workspace en rutas relativas (evitando bucles por rutas duplicadas).
-2. **Guarda antialucinación multi-lenguaje (`EcosystemApiRule`):**
-   * Detecta automáticamente errores de símbolos, variantes o imports inexistentes en compilación/runtime para **Rust**, **JS/TS/React**, **Python**, **Go**, **C#/.NET** y **Java**.
-   * Exige consultar la definición real instalada en disco (`Cargo.lock`/`.cargo/registry`, `node_modules/**/*.d.ts`, `site-packages`, `go doc`, `.nuget`, `.m2`/`javap`) y bloquea ediciones repetidas a ciegas si el subagente reincide sin verificar.
-3. **Cortacircuitos anti-bucles y anti-estancamiento:**
-   * **`LoopGuard`:** detecta y corta llamadas repetidas con los mismos argumentos.
-   * **Aviso de estancamiento:** redirige a subagentes escritores si acumulan demasiados pasos leyendo sin aplicar cambios.
-   * **Síntesis post-límite:** si un subagente alcanza `max_iterations`, genera una síntesis estructurada de lo avanzado y pendiente para no devolver respuestas vacías al `ti_manager`.
-   * **Saneamiento de `tool_calls`:** repara o descarta llamadas JSON truncadas antes de reenviar historial al backend, evitando errores `HTTP 500`.
-4. **Terminal inteligente (`shell_exec`) y procesos en segundo plano (`bg_process`):**
-   * Ejecución con timeout, truncamiento inteligente de logs largos y gestión de servidores de desarrollo en background con lectura de logs bajo demanda.
-5. **Web RAG comprimido (`web_rag`) y Visión vía CDP (`vision_inspect`):**
-   * Extracción de documentación web limpia en Markdown y auditoría visual de interfaces locales mediante Chrome DevTools Protocol (CDP) + modelos con soporte multimodal (`mmproj`).
-6. **Skills bajo demanda (`skills/<nombre>/SKILL.md`):**
-   * Carga perezosa (*lazy loading*) de instrucciones especializadas solo cuando la tarea las requiere.
-7. **Optimización para `ik_llama.cpp` / `llama-swap`:**
-   * Soporte de `/slots` (`save`/`restore`) para preservar el prefijo del `ti_manager` entre invocaciones de subagentes, poda automática de `<think>` de turnos pasados y compatibilidad con splits selectivos VRAM/RAM (`-ngl` + `-ot`) y KV Cache cuantizada (`-ctk q8_0 -ctv q4_0`).
+| Estado | Significado |
+| :--- | :--- |
+| `COMPLETED_VERIFIED` | Editó y `verify_command` pasó |
+| `COMPLETED` | Terminó (agente de lectura o sin verificación configurada) |
+| `COMPLETED_NO_EDITS` | Se esperaban cambios y no editó nada (no cuenta como avance) |
+| `VERIFY_FAILED` | La verificación siguió fallando tras devolverle el error |
+| `MAX_ITERATIONS_REACHED` | Agotó pasos; incluye una síntesis de lo hecho y lo pendiente |
 
 ---
 
-## 5. Arquitectura en Rust y Modos de Ejecución ("1 Core, 4 Protocolos")
+## 4. Capacidades y guardas
 
-Construido en **Rust (Edición 2021)** para producir un binario nativo único (`oai` / `oai.exe`) con bajo consumo de RAM (~5–15 MB) y arranque instantáneo:
+1. **Edición segura (`apply_diff` / `write_file`)**
+   * SEARCH/REPLACE **exacto y único**. Si el bloque aparece varias veces, devuelve las líneas para que el modelo añada contexto, o se puede usar `replace_all`.
+   * Si no hay coincidencia exacta, intenta una **coincidencia flexible por espacios**, siempre que sea única, y re-indenta el reemplazo.
+   * Quita los números de línea (`  12 | `) que el modelo copia de `read_file`.
+   * Cuando falla, muestra el fragmento más cercano. Rechaza `search` vacío y `write_file` sin `content`, que antes vaciaba el archivo.
+   * Escritura atómica que preserva el estilo CRLF/LF y el BOM del archivo, seguida de un diagnóstico post-edición (JSON/YAML, `ast.parse` de Python, `node --check`, delimitadores con soporte de lifetimes de Rust).
+2. **Guarda antialucinación multi-lenguaje.** Detecta símbolos inexistentes (Rust, TS/JS, Python, Go, C#, Java) y bloquea nuevas ediciones hasta que el subagente consulte la dependencia instalada.
+3. **Anti-bucles**
+   * `LoopGuard` con ventana deslizante y firma canónica: bloquea repeticiones idénticas y alternancias A-B-A-B, y se reinicia cuando el workspace cambia.
+   * Si un agente de edición pasa 8 pasos sin editar, recibe un correctivo.
+   * Si agota sus pasos, produce una síntesis post-límite.
+4. **Cliente LLM robusto**
+   * Reintentos con backoff ante caídas de conexión, 429 y 5xx (por ejemplo, durante el hot-swap).
+   * Timeout hasta el primer token y timeout de inactividad entre chunks: una generación larga pero sana no se corta.
+   * Si el modelo corta su respuesta por `max_tokens` (`finish_reason=length`), se le pide que continúe.
+   * IDs de tool call únicos.
+   * Reparación automática de historiales con tool calls sin resultado (Ctrl+C, abortos).
+5. **Parser tolerante.** Acepta `<tool_call>{…}</tool_call>` (Hermes/Qwen), `<function=…><parameter=…>` (Qwen3-Coder) y bloques ```` ```json ```` solo si nombran una herramienta permitida.
+6. **Shell y procesos**
+   * `shell_exec` con timeout (300 s por defecto); al vencer, mata todo el árbol de procesos.
+   * La salida se captura acotada: se conservan el inicio y el final, que es donde está el error.
+   * `bg_start` / `bg_logs` / `bg_kill` solo actúan sobre procesos registrados por el propio harness.
+7. **Búsqueda.** `search_code` respeta `.gitignore` (usa el motor de ripgrep), acepta regex y usa smart-case.
+8. **Web RAG.** Soporta SearXNG, Tavily, DuckDuckGo, y GitHub/HN/Wikipedia como respaldo. Bloquea destinos de red privada (anti-SSRF), limita cada descarga a 3 MB y marca el contenido web como **no confiable**.
+9. **Visión.** Chrome/Edge headless con el sandbox activo, más telemetría DOM y un modelo multimodal (`mmproj`).
+10. **Skills bajo demanda.** Archivos `skills/<nombre>/SKILL.md` que se activan por triggers. Cada skill se limita a unos 1.5K tokens.
+11. **Optimización para llama-swap.** `/slots` save/restore del TI Manager, poda de `<think>` histórico y lectura del `n_ctx` real del servidor para fijar el presupuesto.
+12. **Trazas.** Cada llamada LLM y cada herramienta queda registrada en `.harness/traces/run-*.jsonl`, con tokens, latencia, `finish_reason` y resultado.
+
+---
+
+## 5. Seguridad, permisos y deshacer
+
+El harness ejecuta comandos reales, así que la seguridad no depende del modelo:
+
+| Capa | Qué hace |
+| :--- | :--- |
+| **Herramientas permitidas** | Cada agente solo puede ejecutar sus `allowed_tools`, también cuando el modelo inventa una llamada en texto |
+| **Confinamiento de rutas** | Todas las rutas se resuelven dentro del workspace: `../`, rutas absolutas externas y symlinks hacia afuera se rechazan. Escribir en `.git/` está bloqueado. La lectura extra solo se permite en cachés de dependencias (`~/.cargo/registry`, `~/go/pkg/mod`…) |
+| **Permisos** | `auto` (por defecto) pregunta solo lo peligroso: `rm -rf`, `git push`, `curl … \| sh`, `sudo`, `DROP TABLE`… `ask` pregunta todo, `read_only` impide escribir y `yolo` nunca pregunta. Lo destructivo de verdad (`rm -rf /`, `mkfs`, fork bombs) se bloquea **siempre** |
+| **Sin usuario = denegar** | En MCP, en `serve` o en CI sin TTY, lo que requiere aprobación se deniega. En ACP la aprobación llega al IDE con `session/request_permission` |
+| **Workspace de confianza** | La config, las skills y la memoria propias de un repo solo se cargan si confías en él (se pregunta una vez y se recuerda, o se usa `--trust-workspace`). Un repo clonado no puede redirigir tu endpoint ni inyectar instrucciones |
+| **Checkpoints** | Antes de cada subagente que edita se crea un commit huérfano en `refs/oai/checkpoints/*` que incluye los archivos nuevos y no toca tu rama, tu índice ni tu stash. Se lista con `/checkpoints` y se restaura con `/undo`, `oai undo` o la herramienta `git_rollback` |
+
+Modos por CLI: `--permissions ask`, `--read-only`, `--yolo`. En la TUI: `/permissions <modo>`.
+
+---
+
+## 6. Modos de ejecución e integraciones
 
 ```mermaid
 flowchart LR
-    subgraph Clients["Clientes y Entornos"]
-        TUI["Terminal TUI<br/>(oai chat)"]
-        MCP["IDEs compatibles MCP<br/>(oai mcp)"]
-        ACP["Neovim / Editores ACP &<br/>Clientes OpenAI (:8090)"]
-        CLI["Automatización / CI<br/>(oai run 'tarea')"]
-    end
-
-    subgraph Adapters["Adaptadores en Rust"]
-        AdapterTUI["chat_tui + tui_hud (crossterm)"]
-        AdapterMCP["mcp_server (JSON-RPC Stdio)"]
-        AdapterACP["acp_server & openai_proxy"]
-        AdapterCLI["Batch Runner"]
-    end
-
-    subgraph CoreEngine["Opened-AI Core (tokio + reqwest + serde)"]
-        Orchestrator["TI Manager + Subagentes Efímeros<br/>+ Loop & Anti-Hallucination Guards<br/>+ Git Checkpointer"]
-    end
-
-    TUI --> AdapterTUI --> Orchestrator
-    MCP --> AdapterMCP --> Orchestrator
-    ACP --> AdapterACP --> Orchestrator
-    CLI --> AdapterCLI --> Orchestrator
+    TUI["oai chat"] --> Core
+    MCP["oai mcp (stdio)"] --> Core
+    ACP["oai acp (stdio)"] --> Core
+    Proxy["oai serve (:8090)"] --> Core
+    CLI["oai run · oai subagent"] --> Core
+    Core["Núcleo: TI Manager + subagentes<br/>runtime · sandbox · checkpoints · bus de eventos"]
 ```
 
-### Modos disponibles del binario `oai`
-1. **`oai chat`**: TUI interactiva con HUD de estado, panel de plan (`.harness/PLAN.md`), árbol de iteraciones, `<think>` colapsable (`Ctrl+O` / `/think`), selector `/model` al vuelo, `/resume` y `/clear`.
-2. **`oai mcp`**: Servidor MCP por `stdio` para IDEs compatibles.
-3. **`oai acp` / `oai serve --host 0.0.0.0 --port 8090`**: Integración ACP (`stdio`) o Proxy OpenAI con streaming SSE.
-4. **`oai run "<instrucción>"`**: Ejecución autónoma *one-shot* desde terminal o scripts.
+### 6.1. TUI — `oai chat`
+HUD fijo con el plan, el KV usado y la velocidad. `<think>` se colapsa y se expande con `Ctrl+O`. Las aprobaciones de permisos aparecen como tarjetas y Ctrl+C cancela de forma segura.
+
+| Comando | Acción |
+| :--- | :--- |
+| texto libre | TI Manager |
+| `@agente <tarea>` | subagente directo |
+| `/model [id\|manager]` | chat directo con un modelo (con herramientas) o volver al manager |
+| `/plan` · `/resume` · `/clear` | plan, reanudar sesión, reiniciar |
+| `/checkpoints` · `/undo [ref]` | listar / restaurar checkpoints |
+| `/permissions [modo]` | cambiar el modo de permisos |
+| `/vision` · `/rag` · `/agents` · `/skills` · `/status` | utilidades |
+
+### 6.2. ACP — Zed, codecompanion.nvim, avante.nvim
+Implementa ACP v1:
+* Sesiones: `session/new`, `session/load`, `session/prompt` y `session/cancel`.
+* Streaming de pensamiento, tool calls con su estado y ubicación, y plan.
+* Permisos vía `session/request_permission`.
+* **Modos = agentes**: `ti_manager` o cualquier subagente directo.
+
+```jsonc
+// Zed: settings.json
+"agent_servers": {
+  "Opened-AI": { "command": "oai", "args": ["acp"] }
+}
+```
+
+### 6.3. MCP — Claude Desktop, Cursor, VS Code, Antigravity
+Herramientas: `oai_run_ti_manager`, `oai_delegate_subagent`, `oai_rollback`, `oai_vision_inspect`, `oai_web_rag` y `oai_catalog`. Soporta `notifications/progress` y cancelación.
+
+```json
+{ "mcpServers": { "opened-ai": { "command": "oai", "args": ["mcp", "--workspace", "/ruta/proyecto"] } } }
+```
+> En MCP no hay usuario interactivo: lo que requiere aprobación se deniega. Usa `--yolo` solo si confías en la tarea.
+
+### 6.4. Proxy OpenAI — `oai serve`
+Expone `oai-ti-manager` y `oai-<subagente>` como modelos en `/v1/models` y transmite el progreso como `reasoning_content`.
+* Por defecto escucha solo en `127.0.0.1`.
+* Con `--host 0.0.0.0` exige `serve.api_token` (o `OPENED_AI_SERVE_TOKEN`).
+* Sin CORS salvo en `serve.allowed_origins`. Rechaza `Origin` y `Host` ajenos para cortar ataques desde el navegador y el DNS rebinding.
+
+### 6.5. CLI
+```bash
+oai run "agrega validación al endpoint /login"
+oai subagent qa_tester "corre cargo test y reporta fallos"   # exit code 2 si no hubo avance
+oai undo --list && oai undo                                  # deshacer
+oai agents                                                   # coste en tokens del prompt de cada agente
+```
 
 ---
 
-## 6. Estructura del Proyecto (`opened-ai`)
+## 7. Configuración
 
-```text
-opened-ai/
-├── README.md                  # Documentación y arquitectura de Opened-AI
-├── Cargo.toml                 # Manifiesto Rust (paquete `opened-ai`, binario `oai`)
-├── install.sh / install.ps1   # Compilación e instalación en Linux / Windows
-├── config/
-│   ├── config.yaml            # Endpoint OpenAI-compatible, presupuestos de contexto y agentes
-│   └── llama-swap-vision.yaml # Plantilla de referencia para llama-swap con visión y slots
-├── src/
-│   ├── main.rs                # Entrypoint CLI: chat, mcp, acp, serve, run
-│   ├── config.rs              # Carga de config.yaml + overrides (`OPENED_AI_HOST`, etc.)
-│   ├── skills.rs              # Motor lazy-loaded de Skills (`SKILL.md`)
-│   ├── interfaces/            # chat_tui.rs, tui_hud.rs, mcp_server.rs, acp_server.rs, openai_proxy.rs
-│   ├── core/                  # orchestrator.rs, subagent.rs, client.rs, loop_guard.rs, checkpoint.rs
-│   └── tools/                 # execute_local_tool, diagnostics.rs, bg_process.rs, web_rag.rs, vision_cdp.rs
-└── skills/                    # Biblioteca modular de Skills bajo demanda
-```
+La config se busca en este orden:
+1. `--config` / `OPENED_AI_CONFIG`.
+2. Si el workspace es de confianza: `.harness/config.yaml`, `config/config.local.yaml` u `opened-ai.yml`.
+3. `~/.config/opened-ai/config.yaml` (o `%LOCALAPPDATA%\opened-ai\` en Windows).
+4. La plantilla junto al binario.
 
----
-
-## 7. Configuración Rápida (`config/config.yaml`)
-
-Ajusta `server.base_url` al endpoint de tu servidor local (`llama-swap`, `llama-server`, Ollama o cualquier API compatible con OpenAI):
+Las claves desconocidas producen un error claro en lugar de ignorarse en silencio.
 
 ```yaml
 server:
-  base_url: "http://127.0.0.1:8080/v1"
-  timeout_secs: 600
-  use_slots_cache: true
+  base_url: "http://127.0.0.1:8080/v1"   # o OPENED_AI_HOST / --server
+  timeout_seconds: 600                   # hasta el primer token (incluye hot-swap)
+  stream_idle_timeout_seconds: 180
+  max_retries: 3
 
 context_budget:
   max_context_tokens: 32768
   soft_limit_tokens: 24576
+  shell_timeout_seconds: 300
+
+permissions:
+  mode: auto        # auto | ask | read_only | yolo
+
+agents:
+  ti_manager:
+    model: "qwen38-distill"
+    allowed_tools: [delegate_subagent, update_plan, read_file, git_rollback]
+    system_prompt: "…"
+  semi_sr_dev:
+    model: "qwen38-distill"
+    reasoning_budget: 0          # desactiva <think> (chat_template_kwargs.enable_thinking=false)
+    extra_body: { top_k: 20 }    # parámetros propios del backend
+    allowed_tools: [read_file, apply_diff, write_file, shell_exec]
 ```
 
-También puedes sobrescribir el host sin editar archivos mediante variables de entorno (por ejemplo `OPENED_AI_HOST=<IP_O_HOST>`).
+**Verificación por proyecto.** Crea `.harness/project.yaml` con:
+```yaml
+verify_command: "cargo check -q"   # o "npm run -s typecheck", "pytest -q", …
+```
+
+Ver la plantilla completa y comentada en [`config/config.yaml`](config/config.yaml).
+
+---
+
+## 8. Desarrollo
+
+```bash
+cargo test                                   # unitarios + e2e con un servidor LLM simulado (SSE real)
+cargo clippy --all-targets -- -D warnings
+bash scripts/smoke_protocols.sh target/debug/oai   # handshake MCP/ACP y defensas del proxy
+```
+
+```text
+src/
+├── main.rs              # CLI, flags de permisos y confianza
+├── config.rs            # carga en capas, defaults, validación estricta
+├── skills.rs            # skills lazy (SKILL.md)
+├── core/
+│   ├── orchestrator.rs  # TI Manager
+│   ├── subagent.rs      # subagentes efímeros + compuerta de verificación
+│   ├── runtime.rs       # presupuesto de contexto + despacho de tools (compartido)
+│   ├── client.rs        # cliente OpenAI/llama.cpp: streaming, reintentos, slots
+│   ├── sandbox.rs       # confinamiento de rutas, permisos, confianza
+│   ├── checkpoint.rs    # checkpoints Git y rollback
+│   ├── loop_guard.rs    # parser tolerante + anti-bucles
+│   └── events.rs        # bus de eventos (TUI/ACP/MCP/proxy) + trazas JSONL
+├── interfaces/          # chat_tui, tui_hud, mcp_server, acp_server, openai_proxy
+└── tools/               # despachador, fsutil, proc, diagnostics, bg_process, web_rag, vision_cdp
+```

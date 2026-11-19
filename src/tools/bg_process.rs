@@ -1,7 +1,10 @@
+use crate::tools::fsutil;
+use crate::tools::proc::kill_tree;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fs::{self, File};
-use std::path::Path;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -13,88 +16,103 @@ pub struct BgProcessRecord {
     pub log_file: String,
 }
 
-fn registry_path(workspace: &Path) -> std::path::PathBuf {
+fn registry_path(workspace: &Path) -> PathBuf {
     workspace.join(".harness").join("bg_procs.json")
 }
 
 fn load_registry(workspace: &Path) -> Vec<BgProcessRecord> {
-    let p = registry_path(workspace);
-    if let Ok(raw) = fs::read_to_string(p) {
-        serde_json::from_str(&raw).unwrap_or_default()
-    } else {
-        Vec::new()
-    }
+    fs::read_to_string(registry_path(workspace))
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
 }
 
 fn save_registry(workspace: &Path, list: &[BgProcessRecord]) {
-    let p = registry_path(workspace);
-    if let Some(parent) = p.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
     if let Ok(raw) = serde_json::to_string_pretty(list) {
-        let _ = fs::write(p, raw);
+        let _ = fsutil::atomic_write(&registry_path(workspace), raw.as_bytes());
     }
 }
 
-/// Inicia un proceso en background (ej. servidor web, dev server, watcher) redirigiendo
-/// stdout y stderr a `.harness/bg_logs/<name>.log` sin bloquear al agente.
+fn safe_name(raw: &str) -> String {
+    raw.chars()
+        .map(|c| if c.is_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+        .take(48)
+        .collect()
+}
+
+/// Lee como máximo los últimos `max_bytes` del log (los logs de dev servers crecen sin límite).
+fn read_tail(path: &Path, max_bytes: u64) -> String {
+    let Ok(mut f) = File::open(path) else {
+        return String::new();
+    };
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    if len > max_bytes {
+        let _ = f.seek(SeekFrom::Start(len - max_bytes));
+    }
+    let mut buf = Vec::new();
+    let _ = f.read_to_end(&mut buf);
+    String::from_utf8_lossy(&buf).to_string()
+}
+
+/// Inicia un proceso en background (dev server, watcher) con su propio grupo de procesos,
+/// redirigiendo salida a `.harness/bg_logs/<name>.log`. El permiso ya se validó en el despachador.
 pub async fn tool_bg_start(args: &Value, workspace: &Path) -> String {
-    let cmd_str = args
-        .get("command")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim();
+    let cmd_str = args.get("command").and_then(|v| v.as_str()).unwrap_or("").trim();
     if cmd_str.is_empty() {
         return "[ERROR] `bg_start` requiere el parámetro `command`.".to_string();
     }
+    let name = safe_name(args.get("name").and_then(|v| v.as_str()).unwrap_or("bg_server"));
 
-    let raw_name = args
-        .get("name")
-        .and_then(|v| v.as_str())
-        .unwrap_or("bg_server");
-    let safe_name: String = raw_name
-        .chars()
-        .map(|c| if c.is_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
-        .collect();
+    // Si ya existe uno con el mismo nombre, se detiene antes de relanzar.
+    let mut reg = load_registry(workspace);
+    if let Some(prev) = reg.iter().find(|r| r.name == name) {
+        kill_tree(prev.pid);
+    }
 
     let logs_dir = workspace.join(".harness").join("bg_logs");
     if let Err(e) = fs::create_dir_all(&logs_dir) {
-        return format!("[ERROR] No se pudo crear directorio de logs {:?}: {}", logs_dir, e);
+        return format!("[ERROR] No se pudo crear {:?}: {}", logs_dir, e);
     }
-
-    let log_path = logs_dir.join(format!("{}.log", safe_name));
+    let log_path = logs_dir.join(format!("{}.log", name));
     let stdout_file = match File::create(&log_path) {
         Ok(f) => f,
-        Err(e) => return format!("[ERROR] No se pudo crear archivo de log {:?}: {}", log_path, e),
+        Err(e) => return format!("[ERROR] No se pudo crear el log {:?}: {}", log_path, e),
     };
     let stderr_file = match stdout_file.try_clone() {
         Ok(f) => f,
-        Err(e) => return format!("[ERROR] No se pudo clonar descriptor de log: {}", e),
+        Err(e) => return format!("[ERROR] No se pudo clonar el descriptor de log: {}", e),
     };
 
-    let mut command = if cfg!(target_os = "windows") {
+    let mut command = if cfg!(windows) {
         let mut c = Command::new("powershell");
-        c.args(["-NoProfile", "-Command", cmd_str]);
+        c.args(["-NoProfile", "-NonInteractive", "-Command", cmd_str]);
         c
     } else {
         let mut c = Command::new("sh");
         c.args(["-c", cmd_str]);
         c
     };
-
     command
         .current_dir(workspace)
+        .stdin(Stdio::null())
         .stdout(Stdio::from(stdout_file))
         .stderr(Stdio::from(stderr_file));
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0000_0200 | 0x0800_0000);
+    }
 
     match command.spawn() {
         Ok(mut child) => {
             let pid = child.id();
-            // Esperar 800ms para comprobar si el proceso arrancó bien o falló al instante
-            tokio::time::sleep(Duration::from_millis(800)).await;
-
-            let initial_logs = fs::read_to_string(&log_path)
-                .unwrap_or_default()
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+            let initial_logs: String = read_tail(&log_path, 8192)
                 .lines()
                 .take(25)
                 .collect::<Vec<_>>()
@@ -104,14 +122,13 @@ pub async fn tool_bg_start(args: &Value, workspace: &Path) -> String {
                 return format!(
                     "⚠️ [bg_start] El proceso `{}` (PID {}) terminó prematuramente con estado {}.\n\
                      Logs iniciales:\n{}",
-                    safe_name, pid, exit_status, initial_logs
+                    name, pid, exit_status, initial_logs
                 );
             }
 
-            let mut reg = load_registry(workspace);
-            reg.retain(|r| r.name != safe_name);
+            reg.retain(|r| r.name != name);
             reg.push(BgProcessRecord {
-                name: safe_name.clone(),
+                name: name.clone(),
                 pid,
                 command: cmd_str.to_string(),
                 log_file: log_path.to_string_lossy().to_string(),
@@ -122,13 +139,13 @@ pub async fn tool_bg_start(args: &Value, workspace: &Path) -> String {
                 "✅ [bg_start] Proceso `{}` ejecutándose en segundo plano (PID: {}).\n\
                  📄 Archivo de log: `{}`\n\
                  📋 Salida inicial:\n{}",
-                safe_name,
+                name,
                 pid,
                 log_path.display(),
                 if initial_logs.trim().is_empty() {
-                    "(Sin salida en los primeros 800ms — proceso activo)"
+                    "(Sin salida en los primeros 1200ms — proceso activo)".to_string()
                 } else {
-                    &initial_logs
+                    initial_logs
                 }
             )
         }
@@ -136,44 +153,29 @@ pub async fn tool_bg_start(args: &Value, workspace: &Path) -> String {
     }
 }
 
-/// Lee las últimas líneas del log de un proceso en segundo plano y verifica su estado.
+/// Últimas líneas del log de un proceso en background.
 pub fn tool_bg_logs(args: &Value, workspace: &Path) -> String {
-    let name = args
-        .get("name")
-        .and_then(|v| v.as_str())
-        .unwrap_or("bg_server");
+    let name = safe_name(args.get("name").and_then(|v| v.as_str()).unwrap_or("bg_server"));
     let tail_lines = args
         .get("tail_lines")
         .and_then(|v| v.as_u64())
-        .unwrap_or(50) as usize;
+        .unwrap_or(50)
+        .clamp(1, 400) as usize;
 
     let reg = load_registry(workspace);
     let rec = reg.iter().find(|r| r.name == name);
-
-    let log_path = match rec {
-        Some(r) => std::path::PathBuf::from(&r.log_file),
-        None => workspace
-            .join(".harness")
-            .join("bg_logs")
-            .join(format!("{}.log", name)),
-    };
+    // El log siempre vive en .harness/bg_logs (no se confía en rutas del registro)
+    let log_path = workspace.join(".harness").join("bg_logs").join(format!("{}.log", name));
 
     if !log_path.exists() {
-        let active: Vec<String> = reg
-            .iter()
-            .map(|r| format!("{} (PID {})", r.name, r.pid))
-            .collect();
-        return format!(
-            "[ERROR] No existe log para `{}`. Procesos registrados: {:?}",
-            name, active
-        );
+        let active: Vec<String> = reg.iter().map(|r| format!("{} (PID {})", r.name, r.pid)).collect();
+        return format!("[ERROR] No existe log para `{}`. Procesos registrados: {:?}", name, active);
     }
 
-    let content = fs::read_to_string(&log_path).unwrap_or_default();
+    let content = read_tail(&log_path, 256 * 1024);
     let lines: Vec<&str> = content.lines().collect();
     let start = lines.len().saturating_sub(tail_lines);
     let tail = lines[start..].join("\n");
-
     let pid_info = rec
         .map(|r| format!("PID registrado: {} (`{}`)", r.pid, r.command))
         .unwrap_or_else(|| "PID no registrado".to_string());
@@ -184,60 +186,60 @@ pub fn tool_bg_logs(args: &Value, workspace: &Path) -> String {
         pid_info,
         lines.len() - start,
         lines.len(),
-        if tail.trim().is_empty() {
-            "(Log vacío)"
-        } else {
-            &tail
-        }
+        if tail.trim().is_empty() { "(Log vacío)" } else { &tail }
     )
 }
 
-/// Detiene un proceso en segundo plano por `name` o `pid` (incluyendo su árbol de subprocesos).
+/// Detiene (con todo su árbol) un proceso **registrado** por `bg_start`. Ya no acepta PIDs
+/// arbitrarios: antes un modelo podía matar cualquier proceso del sistema.
 pub fn tool_bg_kill(args: &Value, workspace: &Path) -> String {
-    let name = args.get("name").and_then(|v| v.as_str()).unwrap_or("");
+    let name = safe_name(args.get("name").and_then(|v| v.as_str()).unwrap_or(""));
     let explicit_pid = args.get("pid").and_then(|v| v.as_u64()).map(|p| p as u32);
 
     let mut reg = load_registry(workspace);
-    let target_pid = if let Some(pid) = explicit_pid {
-        Some(pid)
-    } else {
-        reg.iter().find(|r| r.name == name).map(|r| r.pid)
-    };
+    let target = reg
+        .iter()
+        .find(|r| (!name.is_empty() && r.name == name) || Some(r.pid) == explicit_pid)
+        .cloned();
 
-    let Some(pid) = target_pid else {
+    let Some(rec) = target else {
+        let active: Vec<String> = reg.iter().map(|r| r.name.clone()).collect();
         return format!(
-            "[ERROR] No se encontró proceso en background con name=`{}` ni pid explícito.",
-            name
+            "[ERROR] No se encontró proceso en background con name=`{}` ni pid explícito (solo procesos registrados por bg_start: {:?}).",
+            name, active
         );
     };
 
-    let status_msg = if cfg!(target_os = "windows") {
-        match Command::new("taskkill")
-            .args(["/PID", &pid.to_string(), "/T", "/F"])
-            .output()
-        {
-            Ok(out) => {
-                let stdout = String::from_utf8_lossy(&out.stdout);
-                let stderr = String::from_utf8_lossy(&out.stderr);
-                format!("{} {}", stdout.trim(), stderr.trim())
-            }
-            Err(e) => format!("Error invocando taskkill: {}", e),
-        }
-    } else {
-        match Command::new("kill").args(["-9", &pid.to_string()]).output() {
-            Ok(_) => format!("Señal SIGKILL enviada al PID {}", pid),
-            Err(e) => format!("Error enviando kill -9: {}", e),
-        }
-    };
-
-    reg.retain(|r| r.pid != pid && r.name != name);
+    kill_tree(rec.pid);
+    reg.retain(|r| r.name != rec.name);
     save_registry(workspace, &reg);
-
     format!(
-        "🛑 [bg_kill] Proceso `{}` (PID {}) finalizado.\nDetalle del sistema: {}",
-        name,
-        pid,
-        status_msg.trim()
+        "🛑 [bg_kill] Proceso `{}` (PID {}) finalizado.\nDetalle del sistema: árbol de procesos terminado",
+        rec.name, rec.pid
     )
 }
 
+/// Detiene todos los procesos registrados (al salir de la TUI con `/exit` si el usuario lo pide).
+#[allow(dead_code)]
+pub fn kill_all(workspace: &Path) -> usize {
+    let reg = load_registry(workspace);
+    for r in &reg {
+        kill_tree(r.pid);
+    }
+    save_registry(workspace, &[]);
+    reg.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kill_refuses_unregistered_pids() {
+        let ws = std::env::temp_dir().join(format!("oai_bg_{}", std::process::id()));
+        fs::create_dir_all(&ws).unwrap();
+        let out = tool_bg_kill(&serde_json::json!({"name": "x", "pid": 1}), &ws);
+        assert!(out.starts_with("[ERROR]"), "{}", out);
+        let _ = fs::remove_dir_all(&ws);
+    }
+}

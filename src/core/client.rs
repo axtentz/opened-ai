@@ -5,8 +5,45 @@ use regex::Regex;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
+
+static CALL_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// ID único de tool call (los servidores locales a veces omiten `id`; antes se repetía por respuesta).
+pub fn next_call_id() -> String {
+    format!("call_oai_{}", CALL_COUNTER.fetch_add(1, Ordering::Relaxed))
+}
+
+/// Error tipado: el prompt excede `n_ctx` del servidor. Los bucles lo capturan para compactar y reintentar.
+#[derive(Debug)]
+pub struct ContextOverflow(pub String);
+
+impl std::fmt::Display for ContextOverflow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "contexto excedido: {}", self.0)
+    }
+}
+impl std::error::Error for ContextOverflow {}
+
+fn looks_like_context_overflow(body: &str) -> bool {
+    let l = body.to_lowercase();
+    (l.contains("context") || l.contains("n_ctx") || l.contains("prompt is too long"))
+        && (l.contains("exceed") || l.contains("too long") || l.contains("larger than") || l.contains("n_ctx"))
+}
+
+/// Parámetros de una llamada a `/chat/completions`.
+pub struct ChatRequest<'a> {
+    pub model: &'a str,
+    pub messages: &'a [ChatMessage],
+    pub tools: Option<Vec<Value>>,
+    pub temperature: f32,
+    pub max_tokens: usize,
+    pub strip_thinking: bool,
+    pub extra_body: Option<Value>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatMessage {
@@ -89,26 +126,31 @@ pub struct LlmResponse {
     pub prompt_tokens: usize,
     pub completion_tokens: usize,
     pub tokens_per_sec: f64,
-    #[allow(dead_code)]
     pub elapsed_ms: u128,
+    /// `stop`, `tool_calls`, `length`… (`length` = respuesta truncada por `max_tokens`).
+    pub finish_reason: String,
 }
 
 pub struct LlamaClient {
     http: Client,
     cfg: ServerConfig,
     think_regex: Regex,
+    n_ctx_cache: Mutex<HashMap<String, Option<usize>>>,
 }
 
 impl LlamaClient {
     pub fn new(cfg: ServerConfig) -> Result<Self> {
+        // Sin timeout global: el streaming largo se controla con timeout de primer token
+        // y de inactividad entre chunks (una generación sana de 15 min no se corta).
         let http = Client::builder()
-            .timeout(Duration::from_secs(cfg.timeout_seconds))
+            .connect_timeout(Duration::from_secs(10))
             .build()?;
         let think_regex = Regex::new(r"(?s)<think>.*?</think>\s*")?;
         Ok(Self {
             http,
             cfg,
             think_regex,
+            n_ctx_cache: Mutex::new(HashMap::new()),
         })
     }
 
@@ -121,7 +163,7 @@ impl LlamaClient {
     /// es true) y garantizando que todo `tool_calls[].function.arguments` contenga JSON válido
     /// para evitar HTTP 500 en plantillas `--jinja` de llama-server.
     pub fn sanitize_history(&self, messages: &[ChatMessage], strip_thinking: bool) -> Vec<ChatMessage> {
-        messages
+        repair_tool_pairs(messages)
             .iter()
             .map(|m| {
                 let mut clean = m.clone();
@@ -160,8 +202,8 @@ impl LlamaClient {
         collected.join("\n")
     }
 
-    /// Envía una petición de chat con Streaming SSE (`stream: true`) para actualizar el HUD en vivo,
-    /// con fallback transparente a JSON estándar si el servidor responde sin SSE.
+    /// Compatibilidad con la firma anterior.
+    #[allow(dead_code)]
     pub async fn chat_completion(
         &self,
         model: &str,
@@ -171,35 +213,89 @@ impl LlamaClient {
         max_tokens: usize,
         strip_thinking: bool,
     ) -> Result<LlmResponse> {
-        let clean_messages = self.sanitize_history(messages, strip_thinking);
+        self.chat(ChatRequest {
+            model,
+            messages,
+            tools: tools_schema,
+            temperature,
+            max_tokens,
+            strip_thinking,
+            extra_body: None,
+        })
+        .await
+    }
+
+    /// Envía una petición de chat con Streaming SSE (`stream: true`) con:
+    /// - reintentos con backoff ante errores transitorios (conexión, 429, 5xx del hot-swap),
+    /// - timeout hasta el primer chunk (`timeout_seconds`) y de inactividad entre chunks,
+    /// - error tipado [`ContextOverflow`] cuando el prompt excede `n_ctx`.
+    pub async fn chat(&self, req: ChatRequest<'_>) -> Result<LlmResponse> {
+        let clean_messages = self.sanitize_history(req.messages, req.strip_thinking);
         let url = format!("{}/chat/completions", self.cfg.base_url.trim_end_matches('/'));
 
         let mut payload = json!({
-            "model": model,
+            "model": req.model,
             "messages": clean_messages,
-            "temperature": temperature,
-            "max_tokens": max_tokens,
+            "temperature": req.temperature,
+            "max_tokens": req.max_tokens,
             "top_p": 0.9,
             "stream": true,
             "stream_options": { "include_usage": true },
             "timings_per_token": true,
         });
-
-        if let Some(tools) = tools_schema {
+        if let Some(tools) = req.tools {
             if !tools.is_empty() {
                 payload["tools"] = Value::Array(tools);
             }
         }
+        if let Some(Value::Object(extra)) = req.extra_body {
+            for (k, v) in extra {
+                payload[k] = v;
+            }
+        }
 
+        let attempts = self.cfg.max_retries.max(1);
+        let mut last_err: Option<anyhow::Error> = None;
+        for attempt in 0..attempts {
+            if attempt > 0 {
+                let wait = Duration::from_millis(1500 * (1u64 << (attempt - 1).min(4)));
+                tui_hud::set_activity(format!(
+                    "⏳ Reintentando LLM ({}/{}) en {:.1}s…",
+                    attempt + 1,
+                    attempts,
+                    wait.as_secs_f64()
+                ));
+                tokio::time::sleep(wait).await;
+            }
+            match self.chat_once(&url, &payload).await {
+                Ok(r) => return Ok(r),
+                Err(e) => {
+                    if e.downcast_ref::<Transient>().is_none() {
+                        return Err(e);
+                    }
+                    last_err = Some(e);
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("fallo desconocido llamando a {}", url)))
+    }
+
+    async fn chat_once(&self, url: &str, payload: &Value) -> Result<LlmResponse> {
         let t0 = Instant::now();
-        let mut resp = self
-            .http
-            .post(&url)
-            .header("Authorization", format!("Bearer {}", self.cfg.api_key))
-            .json(&payload)
-            .send()
-            .await
-            .with_context(|| format!("Error conectando a {}", url))?;
+        let builder = self.authed(self.http.post(url)).json(payload);
+        let first_timeout = Duration::from_secs(self.cfg.timeout_seconds.max(5));
+        let idle_timeout = Duration::from_secs(self.cfg.stream_idle_timeout_seconds.max(5));
+
+        let mut resp = match tokio::time::timeout(first_timeout, builder.send()).await {
+            Err(_) => return Err(Transient(format!("timeout esperando respuesta de {}", url)).into()),
+            Ok(Err(e)) => {
+                if e.is_connect() || e.is_timeout() || e.is_request() {
+                    return Err(Transient(format!("error conectando a {}: {}", url, e)).into());
+                }
+                return Err(anyhow::anyhow!("error HTTP con {}: {}", url, e));
+            }
+            Ok(Ok(r)) => r,
+        };
 
         let status = resp.status();
         let content_type = resp
@@ -211,7 +307,15 @@ impl LlamaClient {
 
         if !status.is_success() {
             let body_text = resp.text().await.unwrap_or_default();
-            anyhow::bail!("HTTP {} desde {}: {}", status, url, body_text);
+            let short: String = body_text.chars().take(600).collect();
+            if looks_like_context_overflow(&body_text) {
+                return Err(ContextOverflow(short).into());
+            }
+            let code = status.as_u16();
+            if code == 429 || code == 408 || (500..=504).contains(&code) {
+                return Err(Transient(format!("HTTP {} desde {}: {}", status, url, short)).into());
+            }
+            anyhow::bail!("HTTP {} desde {}: {}", status, url, short);
         }
 
         // Fallback si el endpoint respondió JSON no-streaming
@@ -220,145 +324,75 @@ impl LlamaClient {
             return self.parse_non_streaming_response(&body_text, t0.elapsed().as_millis());
         }
 
-        let mut raw_content = String::new();
-        let mut reasoning = String::new();
-        let mut tool_acc: BTreeMap<usize, (String, String, String, String)> = BTreeMap::new();
-        let mut prompt_tokens: usize = 0;
-        let mut completion_tokens: usize = 0;
-        let mut tokens_per_sec: f64 = 0.0;
-        let mut streamed_chunks: usize = 0;
+        let mut acc = StreamAcc::default();
         let mut line_buf: Vec<u8> = Vec::new();
         let mut last_ping = Instant::now();
+        let mut got_first = false;
 
-        while let Some(chunk) = resp.chunk().await? {
+        loop {
+            let wait = if got_first { idle_timeout } else { first_timeout };
+            let chunk = match tokio::time::timeout(wait, resp.chunk()).await {
+                Err(_) => {
+                    return Err(Transient(format!(
+                        "sin datos del servidor durante {}s (stream inactivo)",
+                        wait.as_secs()
+                    ))
+                    .into())
+                }
+                Ok(Err(e)) => return Err(Transient(format!("stream interrumpido: {}", e)).into()),
+                Ok(Ok(None)) => break,
+                Ok(Ok(Some(c))) => c,
+            };
+            got_first = true;
             line_buf.extend_from_slice(&chunk);
             while let Some(pos) = line_buf.iter().position(|&b| b == b'\n') {
                 let raw_line: Vec<u8> = line_buf.drain(..=pos).collect();
                 let line = String::from_utf8_lossy(&raw_line).trim().to_string();
-                if line.is_empty() || !line.starts_with("data:") {
-                    continue;
-                }
-                let data_str = line.trim_start_matches("data:").trim();
-                if data_str == "[DONE]" {
-                    continue;
-                }
-                let Ok(val) = serde_json::from_str::<Value>(data_str) else {
-                    continue;
-                };
-
-                if let Some(usage) = val.get("usage") {
-                    if let Some(pt) = usage["prompt_tokens"].as_u64() {
-                        prompt_tokens = pt as usize;
-                    }
-                    if let Some(ct) = usage["completion_tokens"].as_u64() {
-                        completion_tokens = ct as usize;
-                    }
-                }
-                if let Some(tps) = val["timings"]["predicted_per_second"].as_f64() {
-                    if tps > 0.0 {
-                        tokens_per_sec = tps;
-                    }
-                }
-
-                if let Some(delta) = val["choices"][0].get("delta") {
-                    if let Some(rc) = delta["reasoning_content"].as_str() {
-                        reasoning.push_str(rc);
-                        streamed_chunks += 1;
-                    }
-                    if let Some(c) = delta["content"].as_str() {
-                        raw_content.push_str(c);
-                        streamed_chunks += 1;
-                    }
-                    if let Some(tc_arr) = delta["tool_calls"].as_array() {
-                        for tc in tc_arr {
-                            let idx = tc["index"].as_u64().unwrap_or(0) as usize;
-                            let entry = tool_acc.entry(idx).or_insert_with(|| {
-                                (String::new(), "function".to_string(), String::new(), String::new())
-                            });
-                            if let Some(id) = tc["id"].as_str() {
-                                if !id.is_empty() {
-                                    entry.0 = id.to_string();
-                                }
-                            }
-                            if let Some(tp) = tc["type"].as_str() {
-                                if !tp.is_empty() {
-                                    entry.1 = tp.to_string();
-                                }
-                            }
-                            if let Some(fn_obj) = tc.get("function") {
-                                if let Some(name) = fn_obj["name"].as_str() {
-                                    entry.2.push_str(name);
-                                }
-                                if let Some(args) = fn_obj["arguments"].as_str() {
-                                    entry.3.push_str(args);
-                                    streamed_chunks += 1;
-                                }
-                            }
-                        }
-                    }
-                }
-
+                acc.consume_line(&line);
                 if last_ping.elapsed() >= Duration::from_millis(250) {
                     let secs = t0.elapsed().as_secs_f64().max(0.05);
-                    let live_tps = if tokens_per_sec > 0.0 {
-                        tokens_per_sec
+                    let live_tps = if acc.tokens_per_sec > 0.0 {
+                        acc.tokens_per_sec
                     } else {
-                        streamed_chunks as f64 / secs
+                        acc.streamed_chunks as f64 / secs
                     };
-                    tui_hud::set_streaming_progress(streamed_chunks, live_tps);
+                    tui_hud::set_streaming_progress(acc.streamed_chunks, live_tps);
                     last_ping = Instant::now();
                 }
             }
         }
-
-        // Procesar posible cola sin \n final
+        // Cola sin \n final
         if !line_buf.is_empty() {
             let line = String::from_utf8_lossy(&line_buf).trim().to_string();
-            if let Some(data_str) = line.strip_prefix("data:").map(str::trim) {
-                if data_str != "[DONE]" {
-                    if let Ok(val) = serde_json::from_str::<Value>(data_str) {
-                        if let Some(pt) = val["usage"]["prompt_tokens"].as_u64() {
-                            prompt_tokens = pt as usize;
-                        }
-                        if let Some(ct) = val["usage"]["completion_tokens"].as_u64() {
-                            completion_tokens = ct as usize;
-                        }
-                        if let Some(tps) = val["timings"]["predicted_per_second"].as_f64() {
-                            if tps > 0.0 {
-                                tokens_per_sec = tps;
-                            }
-                        }
-                    }
-                }
-            }
+            acc.consume_line(&line);
         }
 
         let elapsed_ms = t0.elapsed().as_millis();
+        let mut reasoning = acc.reasoning;
         if reasoning.trim().is_empty() {
-            let inline = self.extract_inline_thinking(&raw_content);
+            let inline = self.extract_inline_thinking(&acc.raw_content);
             if !inline.is_empty() {
                 reasoning = inline;
             }
         }
-        let clean_content = self.strip_thinking(&raw_content);
+        let clean_content = self.strip_thinking(&acc.raw_content);
 
-        let tool_calls: Vec<ToolCall> = tool_acc
+        let tool_calls: Vec<ToolCall> = acc
+            .tool_acc
             .into_values()
             .filter(|(_, _, name, _)| !name.is_empty())
             .map(|(id, call_type, name, arguments)| ToolCall {
-                id: if id.is_empty() {
-                    format!("call_{}", elapsed_ms)
-                } else {
-                    id
-                },
+                id: if id.is_empty() { next_call_id() } else { id },
                 call_type,
                 function: FunctionCall { name, arguments },
             })
             .collect();
 
+        let mut completion_tokens = acc.completion_tokens;
         if completion_tokens == 0 {
-            completion_tokens = streamed_chunks;
+            completion_tokens = acc.streamed_chunks;
         }
+        let mut tokens_per_sec = acc.tokens_per_sec;
         if tokens_per_sec == 0.0 && elapsed_ms > 0 {
             tokens_per_sec = (completion_tokens as f64) / (elapsed_ms as f64 / 1000.0);
         }
@@ -367,10 +401,11 @@ impl LlamaClient {
             content: clean_content,
             reasoning,
             tool_calls,
-            prompt_tokens,
+            prompt_tokens: acc.prompt_tokens,
             completion_tokens,
             tokens_per_sec,
             elapsed_ms,
+            finish_reason: acc.finish_reason,
         })
     }
 
@@ -391,11 +426,20 @@ impl LlamaClient {
         let mut tool_calls: Vec<ToolCall> = Vec::new();
         if let Some(tc_arr) = msg.get("tool_calls").and_then(|v| v.as_array()) {
             for tc in tc_arr {
-                if let Ok(parsed) = serde_json::from_value::<ToolCall>(tc.clone()) {
+                let mut tc = tc.clone();
+                if tc["id"].as_str().map(|s| s.is_empty()).unwrap_or(true) {
+                    tc["id"] = Value::String(next_call_id());
+                }
+                // Algunos servidores devuelven `arguments` como objeto en vez de string
+                if tc["function"]["arguments"].is_object() {
+                    tc["function"]["arguments"] = Value::String(tc["function"]["arguments"].to_string());
+                }
+                if let Ok(parsed) = serde_json::from_value::<ToolCall>(tc) {
                     tool_calls.push(parsed);
                 }
             }
         }
+        let finish_reason = choice["finish_reason"].as_str().unwrap_or("").to_string();
 
         let prompt_tokens = data["usage"]["prompt_tokens"].as_u64().unwrap_or(0) as usize;
         let completion_tokens = data["usage"]["completion_tokens"].as_u64().unwrap_or(0) as usize;
@@ -412,6 +456,7 @@ impl LlamaClient {
             completion_tokens,
             tokens_per_sec,
             elapsed_ms,
+            finish_reason,
         })
     }
 
@@ -438,8 +483,7 @@ impl LlamaClient {
         );
         let payload = json!({ "filename": filename });
         if let Ok(resp) = self
-            .http
-            .post(&upstream_url)
+            .authed(self.http.post(&upstream_url))
             .json(&payload)
             .timeout(Duration::from_secs(30))
             .send()
@@ -458,8 +502,7 @@ impl LlamaClient {
             slot_id
         );
         let res = self
-            .http
-            .post(&direct_url)
+            .authed(self.http.post(&direct_url))
             .json(&payload)
             .timeout(Duration::from_secs(30))
             .send()
@@ -481,8 +524,7 @@ impl LlamaClient {
         );
         let payload = json!({ "filename": filename });
         if let Ok(resp) = self
-            .http
-            .post(&upstream_url)
+            .authed(self.http.post(&upstream_url))
             .json(&payload)
             .timeout(restore_timeout)
             .send()
@@ -501,8 +543,7 @@ impl LlamaClient {
             slot_id
         );
         let res = self
-            .http
-            .post(&direct_url)
+            .authed(self.http.post(&direct_url))
             .json(&payload)
             .timeout(Duration::from_secs(30))
             .send()
@@ -514,11 +555,13 @@ impl LlamaClient {
     pub async fn list_models(&self) -> Result<Vec<String>> {
         let url = format!("{}/models", self.cfg.base_url.trim_end_matches('/'));
         let resp = self
-            .http
-            .get(&url)
+            .authed(self.http.get(&url))
             .timeout(Duration::from_secs(5))
             .send()
             .await?;
+        if !resp.status().is_success() {
+            anyhow::bail!("HTTP {} en {}", resp.status(), url);
+        }
         let val: Value = resp.json().await?;
         let mut models = Vec::new();
         if let Some(arr) = val["data"].as_array() {
@@ -529,6 +572,33 @@ impl LlamaClient {
             }
         }
         Ok(models)
+    }
+
+    fn authed(&self, b: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        if self.cfg.api_key.trim().is_empty() {
+            b
+        } else {
+            b.bearer_auth(self.cfg.api_key.trim())
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn server_config(&self) -> &ServerConfig {
+        &self.cfg
+    }
+
+    /// `n_ctx` real del modelo con caché (se consulta una sola vez por modelo).
+    pub async fn cached_context_size(&self, model: &str) -> Option<usize> {
+        if let Ok(g) = self.n_ctx_cache.lock() {
+            if let Some(v) = g.get(model) {
+                return *v;
+            }
+        }
+        let v = self.model_context_size(model).await;
+        if let Ok(mut g) = self.n_ctx_cache.lock() {
+            g.insert(model.to_string(), v);
+        }
+        v
     }
 
     fn server_root_url(&self) -> String {
@@ -612,6 +682,148 @@ impl LlamaClient {
         }
         None
     }
+}
+
+/// Acumulador del streaming SSE de `/chat/completions`.
+#[derive(Default)]
+struct StreamAcc {
+    raw_content: String,
+    reasoning: String,
+    tool_acc: BTreeMap<usize, (String, String, String, String)>,
+    prompt_tokens: usize,
+    completion_tokens: usize,
+    tokens_per_sec: f64,
+    finish_reason: String,
+    streamed_chunks: usize,
+}
+
+impl StreamAcc {
+    fn consume_line(&mut self, line: &str) {
+        let Some(data_str) = line.strip_prefix("data:").map(str::trim) else {
+            return;
+        };
+        if data_str.is_empty() || data_str == "[DONE]" {
+            return;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(data_str) else {
+            return;
+        };
+        if let Some(usage) = val.get("usage") {
+            if let Some(pt) = usage["prompt_tokens"].as_u64() {
+                self.prompt_tokens = pt as usize;
+            }
+            if let Some(ct) = usage["completion_tokens"].as_u64() {
+                self.completion_tokens = ct as usize;
+            }
+        }
+        if let Some(tps) = val["timings"]["predicted_per_second"].as_f64() {
+            if tps > 0.0 {
+                self.tokens_per_sec = tps;
+            }
+        }
+        if let Some(fr) = val["choices"][0]["finish_reason"].as_str() {
+            if !fr.is_empty() {
+                self.finish_reason = fr.to_string();
+            }
+        }
+        let Some(delta) = val["choices"][0].get("delta") else {
+            return;
+        };
+        if let Some(rc) = delta["reasoning_content"].as_str() {
+            self.reasoning.push_str(rc);
+            self.streamed_chunks += 1;
+        }
+        if let Some(c) = delta["content"].as_str() {
+            self.raw_content.push_str(c);
+            self.streamed_chunks += 1;
+        }
+        if let Some(tc_arr) = delta["tool_calls"].as_array() {
+            for tc in tc_arr {
+                let idx = tc["index"].as_u64().unwrap_or(0) as usize;
+                let entry = self.tool_acc.entry(idx).or_insert_with(|| {
+                    (String::new(), "function".to_string(), String::new(), String::new())
+                });
+                if let Some(id) = tc["id"].as_str() {
+                    if !id.is_empty() {
+                        entry.0 = id.to_string();
+                    }
+                }
+                if let Some(tp) = tc["type"].as_str() {
+                    if !tp.is_empty() {
+                        entry.1 = tp.to_string();
+                    }
+                }
+                if let Some(fn_obj) = tc.get("function") {
+                    if let Some(name) = fn_obj["name"].as_str() {
+                        entry.2.push_str(name);
+                    }
+                    if let Some(args) = fn_obj["arguments"].as_str() {
+                        entry.3.push_str(args);
+                        self.streamed_chunks += 1;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Error reintentable (conexión, timeout, 429/5xx).
+#[derive(Debug)]
+struct Transient(String);
+
+impl std::fmt::Display for Transient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+impl std::error::Error for Transient {}
+
+/// Garantiza que cada `assistant.tool_calls[i].id` tenga su mensaje `tool` y elimina mensajes
+/// `tool` huérfanos. Necesario tras cancelar con Ctrl+C, abortos de MCP/ACP o sesiones
+/// restauradas: las plantillas `--jinja` devuelven HTTP 500 ante pares incompletos.
+pub fn repair_tool_pairs(messages: &[ChatMessage]) -> Vec<ChatMessage> {
+    let mut out: Vec<ChatMessage> = Vec::with_capacity(messages.len());
+    let mut i = 0;
+    while i < messages.len() {
+        let m = &messages[i];
+        if m.role == "tool" {
+            // Huérfano: no pertenece al bloque de un assistant con tool_calls
+            i += 1;
+            continue;
+        }
+        out.push(m.clone());
+        i += 1;
+        let Some(calls) = m
+            .tool_calls
+            .as_ref()
+            .filter(|c| !c.is_empty() && m.role == "assistant")
+        else {
+            continue;
+        };
+        let expected: Vec<(String, String)> = calls
+            .iter()
+            .map(|c| (c.id.clone(), c.function.name.clone()))
+            .collect();
+        let mut seen: HashSet<String> = HashSet::new();
+        while i < messages.len() && messages[i].role == "tool" {
+            let t = &messages[i];
+            let id = t.tool_call_id.clone().unwrap_or_default();
+            if expected.iter().any(|(e, _)| *e == id) && seen.insert(id) {
+                out.push(t.clone());
+            }
+            i += 1;
+        }
+        for (id, name) in expected {
+            if !seen.contains(&id) {
+                out.push(ChatMessage::tool_result(
+                    id,
+                    name,
+                    "[CANCELADO]: la herramienta no llegó a ejecutarse (interrupción). Reevalúa si sigue siendo necesaria.",
+                ));
+            }
+        }
+    }
+    out
 }
 
 pub const INVALID_TOOL_ARGS_MARKER: &str = r#"{"_invalid_truncated_json":true}"#;
@@ -701,10 +913,7 @@ mod tests {
     fn server_root_url_strips_v1_suffix() {
         let cfg = ServerConfig {
             base_url: "http://127.0.0.1:8080/v1/".to_string(),
-            slots_url: "http://127.0.0.1:8080/slots".to_string(),
-            api_key: "local".to_string(),
-            timeout_seconds: 600,
-            enable_slot_caching: true,
+            ..Default::default()
         };
         let client = LlamaClient::new(cfg).expect("client");
         assert_eq!(client.server_root_url(), "http://127.0.0.1:8080");
@@ -724,13 +933,7 @@ mod tests {
 
     #[test]
     fn sanitize_history_repairs_truncated_tool_call_json_even_without_think_strip() {
-        let cfg = ServerConfig {
-            base_url: "http://127.0.0.1:8080/v1".to_string(),
-            slots_url: "http://127.0.0.1:8080/slots".to_string(),
-            api_key: "local".to_string(),
-            timeout_seconds: 600,
-            enable_slot_caching: true,
-        };
+        let cfg = ServerConfig::default();
         let client = LlamaClient::new(cfg).expect("client");
         assert!(parse_valid_tool_args(r#"{"agent_name":"semi_sr_dev","task_brief":"use axum::"#).is_err());
         assert!(parse_valid_tool_args(r#"{"agent_name":"semi_sr_dev","task_brief":"ok"}"#).is_ok());
@@ -755,5 +958,58 @@ mod tests {
         assert_eq!(args, INVALID_TOOL_ARGS_MARKER);
         assert!(serde_json::from_str::<Value>(args).is_ok());
     }
-}
 
+    #[test]
+    fn repair_tool_pairs_fills_cancelled_and_drops_orphans() {
+        let call = |id: &str| ToolCall {
+            id: id.to_string(),
+            call_type: "function".to_string(),
+            function: FunctionCall {
+                name: "read_file".to_string(),
+                arguments: "{}".to_string(),
+            },
+        };
+        let msgs = vec![
+            ChatMessage::system("s"),
+            ChatMessage::tool_result("orphan", "read_file", "x"),
+            ChatMessage::user("u"),
+            ChatMessage {
+                role: "assistant".into(),
+                content: None,
+                tool_calls: Some(vec![call("a"), call("b")]),
+                tool_call_id: None,
+                name: None,
+            },
+            ChatMessage::tool_result("a", "read_file", "ok"),
+        ];
+        let fixed = repair_tool_pairs(&msgs);
+        let roles: Vec<&str> = fixed.iter().map(|m| m.role.as_str()).collect();
+        assert_eq!(roles, vec!["system", "user", "assistant", "tool", "tool"]);
+        assert_eq!(fixed[4].tool_call_id.as_deref(), Some("b"));
+        assert!(fixed[4].content.as_deref().unwrap().contains("CANCELADO"));
+    }
+
+    #[test]
+    fn detects_context_overflow_bodies() {
+        assert!(looks_like_context_overflow(
+            r#"{"error":{"message":"the request exceeds the available context size"}}"#
+        ));
+        assert!(looks_like_context_overflow("prompt is too long: n_ctx 32768"));
+        assert!(!looks_like_context_overflow("model not found"));
+    }
+
+    #[test]
+    fn stream_accumulator_parses_tool_calls_and_finish_reason() {
+        let mut acc = StreamAcc::default();
+        acc.consume_line(r#"data: {"choices":[{"delta":{"reasoning_content":"pienso"}}]}"#);
+        acc.consume_line(r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"x1","function":{"name":"read_file","arguments":"{\"pa"}}]}}]}"#);
+        acc.consume_line(r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"th\":\"a\"}"}}]}}]}"#);
+        acc.consume_line(r#"data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":5}}"#);
+        acc.consume_line("data: [DONE]");
+        assert_eq!(acc.reasoning, "pienso");
+        assert_eq!(acc.finish_reason, "tool_calls");
+        assert_eq!(acc.prompt_tokens, 10);
+        let (id, _, name, args) = acc.tool_acc.get(&0).unwrap();
+        assert_eq!((id.as_str(), name.as_str(), args.as_str()), ("x1", "read_file", r#"{"path":"a"}"#));
+    }
+}

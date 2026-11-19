@@ -7,8 +7,14 @@ server:
   # Endpoint principal de tu router llama-swap (local, LAN o túnel DuckDNS/Caddy)
   base_url: "http://127.0.0.1:8080/v1"
   slots_url: "http://127.0.0.1:8080/slots"
+  # También vía OPENED_AI_API_KEY (preferible a dejarla en el archivo)
   api_key: "homelab"
+  # Espera máxima hasta el primer token (incluye hot-swap de modelo y prefill)
   timeout_seconds: 600
+  # Silencio máximo entre chunks una vez iniciado el streaming
+  stream_idle_timeout_seconds: 180
+  # Reintentos ante errores transitorios (conexión caída, 429, 5xx durante el swap)
+  max_retries: 3
   # Usar persistencia de KV Cache (/slots/0?action=save|restore) para el TI Manager
   enable_slot_caching: true
 
@@ -20,8 +26,38 @@ context_budget:
   strip_historical_thinking: true
   # Máximo de caracteres de salida de consola por comando antes de truncar (head + tail)
   max_shell_output_chars: 4000
-  # Crear snapshot en Git automáticamente antes de que un subagente edite archivos
+  # Timeout por defecto de shell_exec (el modelo puede pedir hasta 4x con `timeout_secs`)
+  shell_timeout_seconds: 300
+  # Checkpoint Git (incluye archivos nuevos, sin tocar rama/índice) antes de cada subagente que edita.
+  # Se listan con `/checkpoints` y se restauran con `/undo` u `oai undo`.
   auto_git_checkpoint: true
+  # Traza JSONL de llamadas LLM y herramientas en .harness/traces/ (depuración y replay)
+  trace: true
+
+# ==============================================================================
+# PERMISOS (sandbox): las rutas siempre quedan confinadas al workspace.
+#   auto      → pregunta solo lo peligroso (rm -rf, git push, curl|sh, sudo…)
+#   ask       → pregunta cada shell y cada escritura
+#   read_only → sin escrituras ni shell
+#   yolo      → nunca pregunta (sigue bloqueando lo destructivo). CLI: --yolo
+# Sin usuario interactivo (MCP, serve, CI) lo que requiere aprobación se DENIEGA.
+# ==============================================================================
+permissions:
+  mode: auto
+  # deny_commands: ["(?i)terraform\\s+destroy"]
+  # ask_commands: ["(?i)\\bnpm\\s+install\\b"]
+  # extra_read_paths: ["/opt/sdk"]          # además de ~/.cargo/registry, ~/go/pkg/mod, etc.
+  # allowed_private_hosts: ["192.168.18.10"] # web_rag bloquea la LAN por defecto (anti-SSRF)
+
+# `oai serve` fuera de 127.0.0.1 exige token (también OPENED_AI_SERVE_TOKEN)
+# serve:
+#   api_token: "cambia-esto"
+#   allowed_origins: []
+
+# Verificación que el harness ejecuta cuando un subagente editó archivos. Si falla, el error
+# vuelve al subagente; si sigue fallando el reporte queda VERIFY_FAILED (no cuenta como avance).
+# Mejor por proyecto: `.harness/project.yaml` → `verify_command: "cargo check -q"`
+# verify_command: "cargo check -q"
 
 # ==============================================================================
 # DEFINICIÓN DECLARATIVA DE AGENTES (Orquestador + Subagentes de Contexto Efímero)
@@ -48,6 +84,7 @@ agents:
       - "find_files"
       - "read_file"
       - "git_checkpoint"
+      - "git_rollback"
     system_prompt: |
       Eres el TI Manager (Orquestador Principal) de Opened-AI.
       Tu misión es liderar el desarrollo de software manteniendo tu ventana de contexto ultra-limpia y avanzando con hitos concretos.

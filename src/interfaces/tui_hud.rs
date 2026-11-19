@@ -856,6 +856,10 @@ pub fn push_card(icon: &str, title: &str, meta: &str, body: &str) {
 }
 
 pub fn push_notice(indent: usize, is_warn: bool, text: &str) {
+    crate::core::events::emit(crate::core::events::AgentEvent::Notice {
+        text: text.to_string(),
+        warn: is_warn,
+    });
     if is_active() {
         push_item(TranscriptItem::Notice {
             indent,
@@ -1704,8 +1708,7 @@ fn draw_hud_at_top<W: Write>(out: &mut W, state: &HudState, cols: u16) {
         vel_str
     );
 
-    let phase_bar = if state.plan_total > 0 {
-        let pct = (state.plan_done * 100) / state.plan_total;
+    let phase_bar = if let Some(pct) = (state.plan_done * 100).checked_div(state.plan_total) {
         let filled = (state.plan_done * 14) / state.plan_total;
         format!(
             "\x1b[38;2;80;250;123m{}\x1b[38;2;68;71;90m{}\x1b[0m {:>3}% ({}/{})",
@@ -1921,16 +1924,14 @@ mod tests {
         let mut out = String::with_capacity(s.len());
         let mut chars = s.chars().peekable();
         while let Some(c) = chars.next() {
-            if c == '\x1b' {
-                if chars.peek() == Some(&'[') {
-                    chars.next();
-                    while let Some(nc) = chars.next() {
-                        if ('@'..='~').contains(&nc) {
-                            break;
-                        }
+            if c == '\x1b' && chars.peek() == Some(&'[') {
+                chars.next();
+                for nc in chars.by_ref() {
+                    if ('@'..='~').contains(&nc) {
+                        break;
                     }
-                    continue;
                 }
+                continue;
             }
             out.push(c);
         }

@@ -22,11 +22,14 @@ pub fn discover_skills(workspace: &Path) -> Vec<SkillMetadata> {
         .and_then(|p| p.parent().map(|d| d.to_path_buf()))
         .unwrap_or_else(|| PathBuf::from("."));
 
-    let mut roots = vec![
-        workspace.join(".harness").join("skills"),
-        workspace.join("skills"),
-        exe_dir.join("skills"),
-    ];
+    // Las skills del propio repo solo se cargan si el usuario confió en el workspace:
+    // un SKILL.md malicioso con triggers genéricos sería inyección de prompt directa.
+    let mut roots = Vec::new();
+    if crate::core::sandbox::workspace_trusted() {
+        roots.push(workspace.join(".harness").join("skills"));
+        roots.push(workspace.join("skills"));
+    }
+    roots.push(exe_dir.join("skills"));
     for app_dir in ["opened-ai", "llama-harness"] {
         #[cfg(windows)]
         {
@@ -51,11 +54,6 @@ pub fn discover_skills(workspace: &Path) -> Vec<SkillMetadata> {
                 roots.push(PathBuf::from(home).join(".config").join(app_dir).join("skills"));
             }
         }
-    }
-    #[cfg(windows)]
-    {
-        roots.push(PathBuf::from(r"b:\develop\opened-ai\skills"));
-        roots.push(PathBuf::from(r"b:\develop\llama_harness\skills"));
     }
 
     let mut seen_names = HashSet::new();
@@ -136,15 +134,25 @@ pub fn format_skills_catalog(workspace: &Path) -> String {
 pub fn load_skill_body(workspace: &Path, skill_name: &str) -> String {
     let skills = discover_skills(workspace);
     let target = skill_name.trim().to_lowercase();
+    if target.is_empty() {
+        return "[ERROR] Falta `skill_name`.".to_string();
+    }
+    // Coincidencia exacta primero; subcadena solo si es única (antes cargaba la primera parcial)
+    let exact = skills.iter().find(|s| s.name.to_lowercase() == target);
+    let partial: Vec<&SkillMetadata> = skills
+        .iter()
+        .filter(|s| s.name.to_lowercase().contains(&target))
+        .collect();
+    let chosen = exact.or(if partial.len() == 1 { Some(partial[0]) } else { None });
 
-    for s in &skills {
-        if s.name.to_lowercase() == target || s.name.to_lowercase().contains(&target) {
+    if let Some(s) = chosen {
+        {
             return match fs::read_to_string(&s.file_path) {
                 Ok(content) => format!(
                     "=== 📚 SKILL CARGADA: `{}` ({}) ===\n{}",
                     s.name,
                     s.file_path.display(),
-                    content
+                    truncate_skill(&content)
                 ),
                 Err(e) => format!("[ERROR] No se pudo leer {:?}: {}", s.file_path, e),
             };
@@ -190,7 +198,7 @@ pub fn match_triggered_skills(
                 combined_body.push_str(&format!(
                     "\n--- [AUTO-SKILL ACTIVADA POR TRIGGER: `{}`] ---\n{}\n",
                     s.name,
-                    raw.trim()
+                    truncate_skill(raw.trim())
                 ));
                 if matched_names.len() >= max_skills {
                     break;
@@ -206,12 +214,25 @@ pub fn match_triggered_skills(
     }
 }
 
+/// Tope de seguridad contra un SKILL.md desmesurado (ninguna skill real se acerca: ~2.4 KB la mayor).
+const MAX_SKILL_CHARS: usize = 20_000;
+
+fn truncate_skill(body: &str) -> String {
+    if body.chars().count() <= MAX_SKILL_CHARS {
+        body.to_string()
+    } else {
+        let head: String = body.chars().take(MAX_SKILL_CHARS).collect();
+        format!("{}\n… [skill truncada a {} caracteres]", head, MAX_SKILL_CHARS)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn discover_skills_loads_mermaid_and_hermes_skills() {
+        crate::core::sandbox::set_workspace_trusted(true);
         let ws = Path::new(env!("CARGO_MANIFEST_DIR"));
         let skills = discover_skills(ws);
         let names: Vec<String> = skills.into_iter().map(|s| s.name).collect();

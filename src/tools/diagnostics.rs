@@ -1,11 +1,14 @@
+use crate::tools::proc;
 use std::fs;
 use std::path::Path;
-use std::process::Command;
+use std::time::Duration;
+
+const CHECK_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Ejecuta una validación sintáctica rápida inmediatamente después de `write_file` o `apply_diff`.
 /// Si detecta un error de sintaxis, devuelve el detalle exacto para que el subagente lo corrija
-/// en el mismo ciclo sin desperdiciar iteraciones ni romper el build.
-pub fn run_post_edit_diagnostics(workspace: &Path, file_path: &Path) -> String {
+/// en el mismo ciclo. Los checks externos (python/node) corren con timeout y sin bloquear tokio.
+pub async fn run_post_edit_diagnostics(workspace: &Path, file_path: &Path) -> String {
     let ext = file_path
         .extension()
         .and_then(|e| e.to_str())
@@ -43,34 +46,50 @@ pub fn run_post_edit_diagnostics(workspace: &Path, file_path: &Path) -> String {
             }
         },
         "py" => {
-            if let Some(err) = check_balanced_delimiters(&raw) {
-                return format!(
+            // `ast.parse` no genera __pycache__ en el workspace (a diferencia de py_compile).
+            let path_str = file_path.to_string_lossy().to_string();
+            let script = "import ast,sys;ast.parse(open(sys.argv[1],encoding='utf-8').read(),sys.argv[1])";
+            for py in ["python3", "python"] {
+                if let Ok(out) =
+                    proc::run_args(py, &["-c", script, &path_str], workspace, CHECK_TIMEOUT).await
+                {
+                    if out.timed_out {
+                        break;
+                    }
+                    if out.code == Some(0) {
+                        return "✅ [Diagnóstico Post-Edición] Sintaxis Python verificada (`ast.parse` OK).".to_string();
+                    }
+                    let tail: String = out
+                        .stderr
+                        .lines()
+                        .rev()
+                        .take(4)
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .rev()
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    if tail.contains("SyntaxError") || tail.contains("IndentationError") {
+                        return format!(
+                            "❌ [Diagnóstico Post-Edición: SYNTAX ERROR PYTHON]\n{}\n\
+                             👉 Acción requerida: Corrige el error de sintaxis antes de continuar.",
+                            tail
+                        );
+                    }
+                    // Intérprete no usable (alias de Microsoft Store, etc.) → probar el siguiente
+                }
+            }
+            match check_balanced_delimiters(&raw, Lang::Python) {
+                Some(err) => format!(
                     "❌ [Diagnóstico Post-Edición: ERROR PYTHON] {}\n\
                      👉 Acción requerida: Corrige los delimitadores desbalanceados.",
                     err
-                );
+                ),
+                None => "✅ [Diagnóstico Post-Edición] Delimitadores Python balanceados OK.".to_string(),
             }
-            let path_str = file_path.to_string_lossy().to_string();
-            if let Ok(out) = Command::new("python")
-                .args(["-m", "py_compile", &path_str])
-                .current_dir(workspace)
-                .output()
-            {
-                if !out.status.success() {
-                    let stderr = String::from_utf8_lossy(&out.stderr);
-                    return format!(
-                        "❌ [Diagnóstico Post-Edición: SYNTAX ERROR PYTHON]\n{}\n\
-                         👉 Acción requerida: Corrige el error de sintaxis antes de continuar.",
-                        stderr.trim()
-                    );
-                }
-                return "✅ [Diagnóstico Post-Edición] Sintaxis Python verificada (`py_compile` OK)."
-                    .to_string();
-            }
-            "✅ [Diagnóstico Post-Edición] Delimitadores Python balanceados OK.".to_string()
         }
         "js" | "mjs" | "cjs" => {
-            if let Some(err) = check_balanced_delimiters(&raw) {
+            if let Some(err) = check_balanced_delimiters(&raw, Lang::CLike) {
                 return format!(
                     "❌ [Diagnóstico Post-Edición: ERROR JS] {}\n\
                      👉 Acción requerida: Corrige las llaves/paréntesis desbalanceados.",
@@ -78,54 +97,64 @@ pub fn run_post_edit_diagnostics(workspace: &Path, file_path: &Path) -> String {
                 );
             }
             let path_str = file_path.to_string_lossy().to_string();
-            if let Ok(out) = Command::new("node")
-                .args(["--check", &path_str])
-                .current_dir(workspace)
-                .output()
-            {
-                if !out.status.success() {
-                    let stderr = String::from_utf8_lossy(&out.stderr);
-                    return format!(
-                        "❌ [Diagnóstico Post-Edición: SYNTAX ERROR JS (`node --check`)]\n{}\n\
-                         👉 Acción requerida: Corrige el error de sintaxis JS.",
-                        stderr.trim()
-                    );
+            if let Ok(out) = proc::run_args("node", &["--check", &path_str], workspace, CHECK_TIMEOUT).await {
+                if !out.timed_out && out.code.is_some() {
+                    if out.code != Some(0) {
+                        let msg: String = out.stderr.lines().take(6).collect::<Vec<_>>().join("\n");
+                        return format!(
+                            "❌ [Diagnóstico Post-Edición: SYNTAX ERROR JS (`node --check`)]\n{}\n\
+                             👉 Acción requerida: Corrige el error de sintaxis JS.",
+                            msg
+                        );
+                    }
+                    return "✅ [Diagnóstico Post-Edición] Sintaxis JavaScript verificada (`node --check` OK).".to_string();
                 }
-                return "✅ [Diagnóstico Post-Edición] Sintaxis JavaScript verificada (`node --check` OK)."
-                    .to_string();
             }
             "✅ [Diagnóstico Post-Edición] Delimitadores JavaScript balanceados OK.".to_string()
         }
-        "rs" | "ts" | "tsx" | "jsx" | "c" | "cpp" | "h" | "hpp" | "go" | "css" => {
-            if let Some(err) = check_balanced_delimiters(&raw) {
-                return format!(
+        "rs" => match check_balanced_delimiters(&raw, Lang::Rust) {
+            Some(err) => format!(
+                "❌ [Diagnóstico Post-Edición: DELIMITADORES DESBALANCEADOS (.rs)] {}\n\
+                 👉 Acción requerida: Revisa las líneas editadas con `read_file` y corrige con `apply_diff`.",
+                err
+            ),
+            None => "✅ [Diagnóstico Post-Edición] Estructura y delimitadores `.rs` balanceados correctamente.".to_string(),
+        },
+        "ts" | "tsx" | "jsx" | "c" | "cpp" | "h" | "hpp" | "go" | "css" | "java" | "cs" | "kt" => {
+            match check_balanced_delimiters(&raw, Lang::CLike) {
+                Some(err) => format!(
                     "❌ [Diagnóstico Post-Edición: DELIMITADORES DESBALANCEADOS (.{})] {}\n\
                      👉 Acción requerida: Revisa las líneas editadas con `read_file` y corrige con `apply_diff`.",
                     ext, err
-                );
+                ),
+                None => format!(
+                    "✅ [Diagnóstico Post-Edición] Estructura y delimitadores `.{}` balanceados correctamente.",
+                    ext
+                ),
             }
-            format!(
-                "✅ [Diagnóstico Post-Edición] Estructura y delimitadores `.{}` balanceados correctamente.",
-                ext
-            )
         }
-        "html" | "htm" => {
-            if let Some(err) = check_html_structure(&raw) {
-                return format!(
-                    "⚠️ [Diagnóstico Post-Edición: ADVERTENCIA HTML] {}\n\
-                     👉 Verifica que las etiquetas principales estén bien cerradas.",
-                    err
-                );
-            }
-            "✅ [Diagnóstico Post-Edición] Estructura HTML principal verificada OK.".to_string()
-        }
+        "html" | "htm" => match check_html_structure(&raw) {
+            Some(err) => format!(
+                "⚠️ [Diagnóstico Post-Edición: ADVERTENCIA HTML] {}\n\
+                 👉 Verifica que las etiquetas principales estén bien cerradas.",
+                err
+            ),
+            None => "✅ [Diagnóstico Post-Edición] Estructura HTML principal verificada OK.".to_string(),
+        },
         _ => "✅ [Diagnóstico Post-Edición] Archivo guardado y verificado en disco.".to_string(),
     }
 }
 
-/// Verifica de forma ultrarrápida (< 1ms) que llaves `{}`, corchetes `[]` y paréntesis `()`
-/// estén balanceados ignorando comentarios de línea (`//`, `#`), comentarios de bloque (`/* */`) y strings.
-fn check_balanced_delimiters(src: &str) -> Option<String> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lang {
+    Rust,
+    Python,
+    CLike,
+}
+
+/// Verifica `{}`, `[]` y `()` ignorando comentarios y strings. Conoce las particularidades que
+/// antes producían falsos positivos: lifetimes de Rust (`'a`) y comentarios `#` de Python.
+fn check_balanced_delimiters(src: &str, lang: Lang) -> Option<String> {
     let mut stack: Vec<(char, usize)> = Vec::new();
     let chars: Vec<char> = src.chars().collect();
     let mut i = 0;
@@ -142,12 +171,10 @@ fn check_balanced_delimiters(src: &str) -> Option<String> {
             i += 1;
             continue;
         }
-
         if in_line_comment {
             i += 1;
             continue;
         }
-
         if in_block_comment {
             if c == '*' && i + 1 < chars.len() && chars[i + 1] == '/' {
                 in_block_comment = false;
@@ -157,7 +184,6 @@ fn check_balanced_delimiters(src: &str) -> Option<String> {
             i += 1;
             continue;
         }
-
         if let Some(quote) = in_string {
             if c == '\\' {
                 i += 2;
@@ -170,8 +196,12 @@ fn check_balanced_delimiters(src: &str) -> Option<String> {
             continue;
         }
 
-        // Inicio de comentarios
-        if c == '/' && i + 1 < chars.len() {
+        if lang == Lang::Python && c == '#' {
+            in_line_comment = true;
+            i += 1;
+            continue;
+        }
+        if lang != Lang::Python && c == '/' && i + 1 < chars.len() {
             if chars[i + 1] == '/' {
                 in_line_comment = true;
                 i += 2;
@@ -183,7 +213,22 @@ fn check_balanced_delimiters(src: &str) -> Option<String> {
             }
         }
 
-        if c == '"' || c == '\'' || c == '`' {
+        if c == '\'' && lang == Lang::Rust {
+            // Literal de carácter (`'x'`, `'\n'`, `'\u{..}'`) o lifetime (`'a`)
+            if i + 1 < chars.len() && chars[i + 1] == '\\' {
+                if let Some(off) = chars[i + 2..].iter().take(10).position(|&ch| ch == '\'') {
+                    i += off + 3;
+                    continue;
+                }
+            } else if i + 2 < chars.len() && chars[i + 2] == '\'' {
+                i += 3;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+
+        if c == '"' || c == '\'' || (c == '`' && lang == Lang::CLike) {
             in_string = Some(c);
             i += 1;
             continue;
@@ -195,8 +240,7 @@ fn check_balanced_delimiters(src: &str) -> Option<String> {
                 let expected = match c {
                     '}' => '{',
                     ')' => '(',
-                    ']' => '[',
-                    _ => unreachable!(),
+                    _ => '[',
                 };
                 match stack.pop() {
                     Some((open, open_line)) if open != expected => {
@@ -216,18 +260,17 @@ fn check_balanced_delimiters(src: &str) -> Option<String> {
             }
             _ => {}
         }
-
         i += 1;
     }
 
-    if let Some((open, open_line)) = stack.pop() {
-        return Some(format!(
-            "El delimitador '{}' abierto en la línea {} nunca fue cerrado al final del archivo.",
-            open, open_line
-        ));
-    }
-
-    None
+    stack
+        .pop()
+        .map(|(open, open_line)| {
+            format!(
+                "El delimitador '{}' abierto en la línea {} nunca fue cerrado al final del archivo.",
+                open, open_line
+            )
+        })
 }
 
 fn check_html_structure(src: &str) -> Option<String> {
@@ -248,3 +291,20 @@ fn check_html_structure(src: &str) -> Option<String> {
     None
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rust_lifetimes_and_chars_are_not_strings() {
+        let src = "fn x<'a>(s: &'a str) -> char {\n    let c = '{';\n    let n = '\\n';\n    'outer: loop { break 'outer; }\n    c\n}\n";
+        assert_eq!(check_balanced_delimiters(src, Lang::Rust), None);
+        assert!(check_balanced_delimiters("fn x() {", Lang::Rust).is_some());
+    }
+
+    #[test]
+    fn python_hash_comments_with_apostrophes() {
+        let src = "def f():\n    # don't break (\n    return [1, 2]\n";
+        assert_eq!(check_balanced_delimiters(src, Lang::Python), None);
+    }
+}
