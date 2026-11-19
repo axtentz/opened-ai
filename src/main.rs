@@ -102,6 +102,12 @@ enum Commands {
         #[arg(long)]
         list: bool,
     },
+    /// Imprime la config efectiva en JSON (diagnóstico)
+    ConfigDump,
+    /// Imprime lo que recibe un agente: system prompt, guía de OS y schemas de tools (JSON)
+    AgentSpec {
+        agent_name: String,
+    },
     /// TUI interactiva
     Chat,
     /// Servidor MCP sobre stdio (Claude Desktop, Cursor, Antigravity, VS Code…)
@@ -320,6 +326,29 @@ async fn main() -> Result<()> {
             } else {
                 println!("{}", core::checkpoint::rollback(&workspace, target.as_deref()).await);
             }
+        }
+        Commands::ConfigDump => println!("{}", serde_json::to_string_pretty(&config)?),
+        Commands::AgentSpec { agent_name } => {
+            let a = config
+                .agents
+                .get(&agent_name)
+                .ok_or_else(|| anyhow::anyhow!("Agente `{}` no existe", agent_name))?;
+            let system = if agent_name == "ti_manager" {
+                build_manager_system_prompt(&config, &workspace)
+            } else {
+                a.system_prompt.clone()
+            };
+            let spec = json!({
+                "agent": agent_name,
+                "model": a.model,
+                "temperature": a.temperature,
+                "max_tokens": a.max_tokens,
+                "extra_body": a.effective_extra_body(),
+                "system_prompt": system,
+                "os_hint": crate::tools::runtime_os_shell_hint(),
+                "tools": get_tools_schema(&a.allowed_tools),
+            });
+            println!("{}", serde_json::to_string_pretty(&spec)?);
         }
         Commands::Chat => run_interactive_chat(&config, &workspace).await?,
         Commands::Mcp => run_mcp_stdio_server(&config, &workspace).await?,
