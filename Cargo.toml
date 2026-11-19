@@ -21,10 +21,10 @@ regex = "1.11"
 base64 = "0.22"
 walkdir = "2.5"
 ignore = "0.4"
+crossterm = "0.28"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
-crossterm = "0.28"
 
 [profile.release]
 opt-level = 3
