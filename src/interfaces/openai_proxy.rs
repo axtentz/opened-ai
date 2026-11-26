@@ -287,10 +287,16 @@ async fn handle_chat(stream: &mut TcpStream, st: &ProxyState, cors: &str, payloa
     if goal.trim().is_empty() {
         return send(stream, 400, cors, &err_body("No hay mensaje de usuario")).await;
     }
-    let agent = requested_model
-        .trim_start_matches("oai-")
-        .trim_start_matches("lh-")
-        .replace('-', "_");
+    // `/v1/models` publica `oai-<agente>` con `_`→`-`: se resuelve contra los nombres reales
+    // para que agentes cuyo nombre ya lleva `-` también funcionen.
+    let wanted = requested_model.trim_start_matches("oai-").trim_start_matches("lh-");
+    let agent = st
+        .config
+        .agents
+        .keys()
+        .find(|k| k.as_str() == wanted || k.replace('_', "-") == wanted)
+        .cloned()
+        .unwrap_or_else(|| wanted.replace('-', "_"));
     if !st.config.agents.contains_key(&agent) {
         return send(stream, 404, cors, &err_body(&format!("Modelo `{}` no existe (GET /v1/models)", requested_model))).await;
     }

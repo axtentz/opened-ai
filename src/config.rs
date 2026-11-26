@@ -239,11 +239,6 @@ impl AgentConfig {
 }
 
 impl HarnessConfig {
-    #[allow(dead_code)]
-    pub fn load(custom_path: Option<&Path>) -> Result<Self> {
-        Self::load_for_workspace(custom_path, None, false)
-    }
-
     /// Carga la configuración por orden de prioridad:
     /// `--config` / `OPENED_AI_CONFIG` → (si el workspace es de confianza) `.harness/config*`,
     /// `config/config.local*`, `opened-ai.y(a)ml` → config de usuario → plantilla junto al binario.
@@ -352,6 +347,12 @@ impl HarnessConfig {
             let a = &self.agents[name];
             if a.model.trim().is_empty() {
                 errors.push(format!("agente `{}`: `model` vacío", name));
+            }
+            if a.max_iterations == 0 && name != "ti_manager" {
+                errors.push(format!(
+                    "agente `{}`: `max_iterations: 0` (ilimitado) solo se admite en `ti_manager`; los subagentes necesitan un tope (p. ej. 12)",
+                    name
+                ));
             }
             for t in &a.allowed_tools {
                 if !known.contains(&t.as_str()) {

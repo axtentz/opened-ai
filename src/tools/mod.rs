@@ -521,7 +521,7 @@ pub async fn execute_tool(ctx: &ToolCtx<'_>, tool_name: &str, raw_args: &str) ->
                 Err(e) => return ToolOutput::err(e),
             };
             let start = args["start_line"].as_u64().unwrap_or(1).max(1) as usize;
-            let end_req = args["end_line"].as_u64().map(|e| e as usize).unwrap_or(start + 180);
+            let end_req = args["end_line"].as_u64().map(|e| e as usize).unwrap_or(start + 199);
             ToolOutput::from_text(read_file_numbered(&file_path, &file_path.display().to_string(), start, end_req))
         }
         "write_file" => {
@@ -687,14 +687,10 @@ pub async fn execute_tool(ctx: &ToolCtx<'_>, tool_name: &str, raw_args: &str) ->
             web_rag::tool_web_rag(&args, &ctx.config.permissions.allowed_private_hosts).await,
         ),
         "vision_inspect" => {
-            let target = args["target"].as_str().unwrap_or("").trim();
-            let is_url = target.starts_with("http://") || target.starts_with("https://");
-            if !is_url && !target.is_empty() {
-                if let Err(e) = ctx.resolve(target, Access::Read) {
-                    return ToolOutput::err(e);
-                }
-            }
-            ToolOutput::from_text(vision_cdp::tool_vision_inspect(&args, ctx.workspace, &ctx.config.server).await)
+            let extra = ctx.extra_read();
+            ToolOutput::from_text(
+                vision_cdp::tool_vision_inspect(&args, ctx.workspace, &ctx.config.server, Some(&extra)).await,
+            )
         }
         "project_memory" => ToolOutput::from_text(handle_project_memory(ctx.workspace, &args)),
         "clarify" => {
@@ -1161,6 +1157,20 @@ mod tests {
         let out = execute_tool(&ctx, "read_file", r#"{"path":"a.txt","start_line":300,"end_line":100}"#).await;
         assert!(out.ok, "{}", out.text);
         assert!(out.text.contains("   3 | 3"));
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn vision_inspect_confines_model_chosen_paths() {
+        let ws = tmp("vision");
+        let cfg = test_config();
+        let allowed = all();
+        let ctx = ToolCtx { workspace: &ws, config: &cfg, agent: "dev", allowed: &allowed };
+        for target in ["file:///etc/passwd", "../fuera.png"] {
+            let args = json!({ "target": target }).to_string();
+            let out = execute_tool(&ctx, "vision_inspect", &args).await;
+            assert!(!out.ok, "{} → {}", target, out.text);
+        }
         let _ = fs::remove_dir_all(&ws);
     }
 

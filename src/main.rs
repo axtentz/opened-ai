@@ -316,7 +316,7 @@ async fn main() -> Result<()> {
             if let Some(p) = prompt {
                 args["prompt"] = json!(p);
             }
-            println!("{}", tool_vision_inspect(&args, &workspace, &config.server).await);
+            println!("{}", tool_vision_inspect(&args, &workspace, &config.server, None).await);
         }
         Commands::Undo { target, list } => {
             if list {

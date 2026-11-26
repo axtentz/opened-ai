@@ -28,7 +28,15 @@ fn browser_flags() -> Vec<&'static str> {
 /// 2. Si `target` es una imagen local (`.png`, `.jpg`, `.jpeg`, `.webp`), la carga directamente.
 /// 3. Codifica la captura en Base64 y consulta al modelo multimodal local (`qwen36-uncensored` con su `mmproj`)
 ///    a través de `llama-swap` (`http://127.0.0.1:8080/v1/chat/completions`).
-pub async fn tool_vision_inspect(args: &Value, workspace: &Path, server: &ServerConfig) -> String {
+///
+/// `confine`: `None` para rutas que da el humano (CLI, `/vision`); `Some(extra_read)` cuando la
+/// ruta la elige un modelo (tool o MCP): se confina al workspace y se rechaza `file://`.
+pub async fn tool_vision_inspect(
+    args: &Value,
+    workspace: &Path,
+    server: &ServerConfig,
+    confine: Option<&[PathBuf]>,
+) -> String {
     let server_base_url = server.base_url.as_str();
     let raw_target = args
         .get("target")
@@ -55,7 +63,19 @@ pub async fn tool_vision_inspect(args: &Value, workspace: &Path, server: &Server
         .and_then(|v| v.as_str())
         .unwrap_or("qwen36-uncensored");
 
-    let resolved_path = resolve_local_path(workspace, raw_target);
+    let is_url = raw_target.starts_with("http://") || raw_target.starts_with("https://");
+    let resolved_path = match confine {
+        Some(_) if raw_target.starts_with("file://") => {
+            return "[ERROR vision_inspect]: `file://` no está permitido; usa una ruta relativa al workspace.".to_string();
+        }
+        Some(extra_read) if !is_url => {
+            match crate::core::sandbox::resolve(workspace, raw_target, crate::core::sandbox::Access::Read, extra_read) {
+                Ok(p) => p,
+                Err(e) => return e,
+            }
+        }
+        _ => resolve_local_path(workspace, raw_target),
+    };
     let ext = resolved_path
         .extension()
         .and_then(|e| e.to_str())

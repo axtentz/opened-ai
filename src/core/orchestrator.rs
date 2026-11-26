@@ -367,7 +367,9 @@ pub async fn run_orchestrator_with_session(
                 let context_hints = args["context_hints"].as_str().map(|s| s.to_string());
 
                 tui_hud::set_activity(format!("💾 Guardando slot KV ({})…", mgr_cfg.model));
-                let _ = client.save_slot(&mgr_cfg.model, 0, MANAGER_SLOT_FILE).await;
+                // Si no se guardó (modelo no listo, caché desactivada) no se restaura: un .bin viejo
+                // de una delegación anterior corrompería el contexto del manager.
+                let slot_saved = client.save_slot(&mgr_cfg.model, 0, MANAGER_SLOT_FILE).await.unwrap_or(false);
                 tui_hud::set_activity(format!("🤖 Delegando → @{}", target_agent));
                 events::emit(AgentEvent::ToolStart {
                     id: tc.id.clone(),
@@ -389,8 +391,10 @@ pub async fn run_orchestrator_with_session(
                 )
                 .await;
 
-                tui_hud::set_activity(format!("♻️ Restaurando slot KV ({})…", mgr_cfg.model));
-                let _ = client.restore_slot(&mgr_cfg.model, 0, MANAGER_SLOT_FILE).await;
+                if slot_saved {
+                    tui_hud::set_activity(format!("♻️ Restaurando slot KV ({})…", mgr_cfg.model));
+                    let _ = client.restore_slot(&mgr_cfg.model, 0, MANAGER_SLOT_FILE).await;
+                }
                 tui_hud::sync_plan(workspace);
 
                 let (result_text, stalled, preview, ok) = match outcome {
@@ -469,7 +473,9 @@ pub async fn run_orchestrator_with_session(
                     tui_hud::sync_plan(workspace);
                     events::emit(AgentEvent::Plan { entries: plan_entries(workspace) });
                 }
-                "clarify" | "git_checkpoint" | "git_rollback" if out.ok => made_concrete_progress = true,
+                // Sin humano (MCP/ACP/serve) `clarify` recibe una respuesta automática: no es avance.
+                "clarify" if out.ok && !out.text.starts_with("[MODO NO INTERACTIVO") => made_concrete_progress = true,
+                "git_checkpoint" | "git_rollback" if out.ok => made_concrete_progress = true,
                 _ => {}
             }
             session.messages.push(ChatMessage::tool_result(&tc.id, tool_name, out.text));

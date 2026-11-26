@@ -202,29 +202,6 @@ impl LlamaClient {
         collected.join("\n")
     }
 
-    /// Compatibilidad con la firma anterior.
-    #[allow(dead_code)]
-    pub async fn chat_completion(
-        &self,
-        model: &str,
-        messages: &[ChatMessage],
-        tools_schema: Option<Vec<Value>>,
-        temperature: f32,
-        max_tokens: usize,
-        strip_thinking: bool,
-    ) -> Result<LlmResponse> {
-        self.chat(ChatRequest {
-            model,
-            messages,
-            tools: tools_schema,
-            temperature,
-            max_tokens,
-            strip_thinking,
-            extra_body: None,
-        })
-        .await
-    }
-
     /// Envía una petición de chat con Streaming SSE (`stream: true`) con:
     /// - reintentos con backoff ante errores transitorios (conexión, 429, 5xx del hot-swap),
     /// - timeout hasta el primer chunk (`timeout_seconds`) y de inactividad entre chunks,
@@ -582,11 +559,6 @@ impl LlamaClient {
         }
     }
 
-    #[allow(dead_code)]
-    pub fn server_config(&self) -> &ServerConfig {
-        &self.cfg
-    }
-
     /// `n_ctx` real del modelo con caché (se consulta una sola vez por modelo).
     pub async fn cached_context_size(&self, model: &str) -> Option<usize> {
         if let Ok(g) = self.n_ctx_cache.lock() {
@@ -610,8 +582,7 @@ impl LlamaClient {
     pub async fn running_models(&self) -> Result<Vec<(String, String)>> {
         let url = format!("{}/running", self.server_root_url());
         let resp = self
-            .http
-            .get(&url)
+            .authed(self.http.get(&url))
             .timeout(Duration::from_secs(2))
             .send()
             .await?;
@@ -637,8 +608,7 @@ impl LlamaClient {
 
         let url = format!("{}/upstream/{}/health", self.server_root_url(), model);
         let resp = self
-            .http
-            .get(&url)
+            .authed(self.http.get(&url))
             .timeout(Duration::from_secs(self.cfg.timeout_seconds))
             .send()
             .await
@@ -663,8 +633,7 @@ impl LlamaClient {
             format!("{}/props", root),
         ] {
             let Ok(resp) = self
-                .http
-                .get(&url)
+                .authed(self.http.get(&url))
                 .timeout(Duration::from_secs(3))
                 .send()
                 .await

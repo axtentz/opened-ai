@@ -205,12 +205,13 @@ HUD fijo con el plan, el KV usado y la velocidad. `<think>` se colapsa y se expa
 | Comando | Acción |
 | :--- | :--- |
 | texto libre | TI Manager |
-| `@agente <tarea>` | subagente directo |
+| `@agente <tarea>` · `/subagent <agente> <tarea>` | subagente directo |
 | `/model [id\|manager]` | chat directo con un modelo (con herramientas) o volver al manager |
 | `/plan` · `/resume` · `/clear` | plan, reanudar sesión, reiniciar |
 | `/checkpoints` · `/undo [ref]` | listar / restaurar checkpoints |
 | `/permissions [modo]` | cambiar el modo de permisos |
 | `/vision` · `/rag` · `/agents` · `/skills` · `/status` | utilidades |
+| `/exit` · `/quit` · Ctrl+D | salir (detiene los procesos `bg_start` lanzados en la sesión) |
 
 ### 6.2. ACP — Zed, codecompanion.nvim, avante.nvim
 Implementa ACP v1:
@@ -246,6 +247,10 @@ oai run "agrega validación al endpoint /login"
 oai subagent qa_tester "corre cargo test y reporta fallos"   # exit code 2 si no hubo avance
 oai undo --list && oai undo                                  # deshacer
 oai agents                                                   # coste en tokens del prompt de cada agente
+oai skills · oai status                                      # skills instaladas · diagnóstico de config y conexión
+oai web-rag "<consulta|url>"                                 # búsqueda web / URL a Markdown
+oai vision <url|html|imagen> [--viewport mobile] [--prompt …]
+oai config-dump · oai agent-spec <agente>                    # config efectiva y lo que recibe un agente (JSON)
 ```
 
 ---
@@ -259,6 +264,19 @@ La config se busca en este orden:
 4. La plantilla junto al binario.
 
 Las claves desconocidas producen un error claro en lugar de ignorarse en silencio.
+
+Variables de entorno:
+
+| Variable | Uso |
+| :--- | :--- |
+| `OPENED_AI_CONFIG` | ruta de la config |
+| `OPENED_AI_HOST` · `OPENED_AI_BASE_URL` | URL del servidor (llama-swap / llama-server) |
+| `OPENED_AI_API_KEY` | API key del servidor |
+| `OPENED_AI_SERVE_TOKEN` | token de `oai serve` |
+| `SEARXNG_URL` · `TAVILY_API_KEY` | motores de búsqueda de `web_rag` (si no hay, DuckDuckGo y APIs abiertas) |
+| `OPENED_AI_CHROME_NO_SANDBOX=1` | Chrome headless sin sandbox (contenedores) para `vision_inspect` |
+
+Los nombres antiguos `LLAMA_HARNESS_CONFIG`, `LLAMA_HARNESS_BASE_URL` y `LLAMA_HARNESS_HOST` se siguen aceptando.
 
 ```yaml
 server:

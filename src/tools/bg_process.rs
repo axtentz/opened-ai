@@ -127,6 +127,7 @@ pub async fn tool_bg_start(args: &Value, workspace: &Path) -> String {
             }
 
             reg.retain(|r| r.name != name);
+            remember_session_pid(pid);
             reg.push(BgProcessRecord {
                 name: name.clone(),
                 pid,
@@ -219,15 +220,36 @@ pub fn tool_bg_kill(args: &Value, workspace: &Path) -> String {
     )
 }
 
-/// Detiene todos los procesos registrados (al salir de la TUI con `/exit` si el usuario lo pide).
-#[allow(dead_code)]
-pub fn kill_all(workspace: &Path) -> usize {
-    let reg = load_registry(workspace);
-    for r in &reg {
-        kill_tree(r.pid);
+/// PIDs lanzados por ESTE proceso `oai`: al salir solo se matan estos (un PID de una sesión
+/// anterior pudo reciclarse y pertenecer hoy a un proceso ajeno).
+static SESSION_PIDS: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+
+fn remember_session_pid(pid: u32) {
+    if let Ok(mut v) = SESSION_PIDS.lock() {
+        v.push(pid);
     }
-    save_registry(workspace, &[]);
-    reg.len()
+}
+
+/// Detiene los procesos en background que lanzó esta sesión (al salir de la TUI) y los quita
+/// del registro. Devuelve cuántos se detuvieron.
+pub fn kill_session_processes(workspace: &Path) -> usize {
+    let mine: Vec<u32> = SESSION_PIDS.lock().map(|mut v| std::mem::take(&mut *v)).unwrap_or_default();
+    if mine.is_empty() {
+        return 0;
+    }
+    let mut reg = load_registry(workspace);
+    let mut n = 0;
+    reg.retain(|r| {
+        if mine.contains(&r.pid) {
+            kill_tree(r.pid);
+            n += 1;
+            false
+        } else {
+            true
+        }
+    });
+    save_registry(workspace, &reg);
+    n
 }
 
 #[cfg(test)]

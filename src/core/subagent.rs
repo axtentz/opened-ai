@@ -727,7 +727,7 @@ fn detect_api_hallucination(output: &str) -> Option<&'static EcosystemApiRule> {
 fn tool_verified_api_source(tool_name: &str, args: &str, rule: &EcosystemApiRule) -> bool {
     if !matches!(
         tool_name,
-        "read_file" | "find_files" | "search_code" | "grep_search" | "shell_exec"
+        "read_file" | "find_files" | "search_code" | "shell_exec"
     ) {
         return false;
     }
@@ -864,11 +864,6 @@ mod tests {
         assert!(tool_verified_api_source(
             "search_code",
             r#"{"query":"Algorithm","subdir":".cargo/registry/src"}"#,
-            rust
-        ));
-        assert!(tool_verified_api_source(
-            "grep_search",
-            r#"{"query":"Algorithm","path":"Cargo.lock"}"#,
             rust
         ));
         assert!(!tool_verified_api_source(

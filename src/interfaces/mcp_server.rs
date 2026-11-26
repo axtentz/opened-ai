@@ -113,7 +113,7 @@ fn handle_message(shared: &Arc<Shared>, req: Value) {
                 id,
                 json!({
                     "protocolVersion": version,
-                    "capabilities": { "tools": { "listChanged": false } },
+                    "capabilities": { "tools": { "listChanged": false }, "resources": {}, "prompts": {} },
                     "serverInfo": { "name": "opened-ai", "version": env!("CARGO_PKG_VERSION") },
                     "instructions": "Agentes locales (llama.cpp/llama-swap). `oai_run_ti_manager` para tareas completas; `oai_delegate_subagent` para una subtarea acotada."
                 }),
@@ -250,6 +250,11 @@ fn spawn_progress_forwarder(shared: &Arc<Shared>, token: Value) -> Option<events
     })))
 }
 
+/// `(is_error, texto)`: las tools devuelven texto; los errores empiezan con `[ERROR`.
+fn tool_result(text: String) -> (bool, String) {
+    (text.trim_start().starts_with("[ERROR"), text)
+}
+
 async fn handle_tool_call(shared: &Arc<Shared>, tool: &str, args: &Value, progress: Value) -> (bool, String) {
     let ws = shared.workspace.as_path();
     let cfg = &shared.config;
@@ -289,8 +294,11 @@ async fn handle_tool_call(shared: &Arc<Shared>, tool: &str, args: &Value, progre
             let msg = checkpoint::rollback(ws, args["checkpoint"].as_str()).await;
             (!msg.starts_with("[OK]"), msg)
         }
-        "oai_vision_inspect" | "lh_vision_inspect" => (false, tool_vision_inspect(args, ws, &cfg.server).await),
-        "oai_web_rag" | "lh_web_rag" => (false, tool_web_rag(args, &cfg.permissions.allowed_private_hosts).await),
+        "oai_vision_inspect" | "lh_vision_inspect" => {
+            let extra = cfg.extra_read_dirs();
+            tool_result(tool_vision_inspect(args, ws, &cfg.server, Some(&extra)).await)
+        }
+        "oai_web_rag" | "lh_web_rag" => tool_result(tool_web_rag(args, &cfg.permissions.allowed_private_hosts).await),
         "oai_catalog" | "lh_catalog" => {
             let mut out = String::from("Agentes:\n");
             let mut names: Vec<&String> = cfg.agents.keys().collect();

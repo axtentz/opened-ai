@@ -53,8 +53,6 @@ enum ChatMode {
 }
 
 struct AppCtx {
-    cumulative_ephemeral_saved: usize,
-    total_subagents_called: usize,
     session: OrchestratorSession,
     mode: ChatMode,
     direct_histories: HashMap<String, Vec<ChatMessage>>,
@@ -65,6 +63,16 @@ struct AppCtx {
 /// Cara 1: Terminal Interactiva con Alternate Screen, HUD fijo superior, viewport scrolleable,
 /// `<think>` colapsado extensible con `Ctrl+O` y cambio de modelo al vuelo (`/model`).
 pub async fn run_interactive_chat(config: &HarnessConfig, workspace: &Path) -> Result<()> {
+    let res = run_interactive_chat_inner(config, workspace).await;
+    // Los procesos en background (dev servers, watchers) lanzados en la sesión mueren con ella.
+    let n = crate::tools::bg_process::kill_session_processes(workspace);
+    if n > 0 {
+        eprintln!("🧹 {} proceso(s) en background de esta sesión detenido(s).", n);
+    }
+    res
+}
+
+async fn run_interactive_chat_inner(config: &HarnessConfig, workspace: &Path) -> Result<()> {
     let client = LlamaClient::new(config.server.clone())?;
     let mgr_cfg = config.agents.get("ti_manager");
     let default_mgr_model = mgr_cfg
@@ -73,8 +81,6 @@ pub async fn run_interactive_chat(config: &HarnessConfig, workspace: &Path) -> R
     let default_mgr_max_iters = mgr_cfg.map(|a| a.max_iterations).unwrap_or(0);
 
     let mut ctx = AppCtx {
-        cumulative_ephemeral_saved: 0,
-        total_subagents_called: 0,
         session: OrchestratorSession::new(config, workspace),
         mode: ChatMode::Orchestrator,
         direct_histories: HashMap::new(),
@@ -583,8 +589,6 @@ async fn handle_local_command(
     if input == "/clear" {
         match &ctx.mode {
             ChatMode::Orchestrator => {
-                ctx.cumulative_ephemeral_saved = 0;
-                ctx.total_subagents_called = 0;
                 ctx.session = OrchestratorSession::new(config, workspace);
                 OrchestratorSession::clear_saved(workspace);
                 tui_hud::clear_transcript();
@@ -802,6 +806,18 @@ async fn handle_local_command(
         return LocalCommandOutcome::Handled;
     }
 
+    // Comandos que requieren argumento: sin él se muestra el uso en vez de mandarlos al LLM.
+    let usage = match input {
+        "/vision" => Some("Uso: `/vision <url|archivo.html|imagen.png> [prompt]`"),
+        "/rag" => Some("Uso: `/rag <consulta|url>`"),
+        "/subagent" => Some("Uso: `/subagent <agente> <tarea>` (o `@<agente> <tarea>`); `/agents` lista los agentes"),
+        _ => None,
+    };
+    if let Some(u) = usage {
+        tui_hud::push_notice(0, false, u);
+        return LocalCommandOutcome::Handled;
+    }
+
     LocalCommandOutcome::RunPrompt(input.to_string())
 }
 
@@ -829,7 +845,7 @@ async fn execute_prompt_turn(
             "prompt": prompt
         });
         tui_hud::set_activity("👁️ Ejecutando /vision...");
-        let out = tool_vision_inspect(&args, workspace, &config.server).await;
+        let out = tool_vision_inspect(&args, workspace, &config.server, None).await;
         restore_hud_idle(&ctx.mode);
         tui_hud::push_card("👁️", "VISION INSPECT", target, &out);
         return;
@@ -872,8 +888,6 @@ async fn execute_prompt_turn(
         match run_disposable_subagent(client, config, workspace, agent_name, task_brief, None).await
         {
             Ok(rep) => {
-                ctx.cumulative_ephemeral_saved += rep.ephemeral_tokens_discarded;
-                ctx.total_subagents_called += 1;
                 tui_hud::add_saved_kv(rep.ephemeral_tokens_discarded, 1);
                 restore_hud_idle(&ctx.mode);
                 tui_hud::push_card(
@@ -901,14 +915,14 @@ async fn execute_prompt_turn(
                 .await
             {
                 Ok(summary) => {
-                    ctx.cumulative_ephemeral_saved += summary.total_ephemeral_tokens_saved;
-                    ctx.total_subagents_called += summary.subagents_invoked;
                     tui_hud::push_card(
                         "📋",
                         "RESPUESTA DEL TI MANAGER",
                         &format!(
-                            "KV: {} tk · Subagentes: {}",
-                            summary.manager_prompt_tokens, summary.subagents_invoked
+                            "KV: {} tk · Subagentes: {} · KV efímero liberado: {} tk",
+                            summary.manager_prompt_tokens,
+                            summary.subagents_invoked,
+                            summary.total_ephemeral_tokens_saved
                         ),
                         &summary.final_response,
                     );
@@ -1353,6 +1367,7 @@ fn print_help() {
 MODOS DE EJECUCIÓN
   • <mensaje libre>             → Ejecuta el Orquestador `ti_manager` (o modelo directo si usaste `/model <id>`)
   • @<agente> <tarea>           → Ejecuta un subagente efímero directo (con sus tools, sin `ti_manager`)
+  • /subagent <agente> <tarea>  → Igual que `@<agente> <tarea>`
   • /model                      → Lista los modelos reales registrados en `llama-swap` (`:8080`)
   • /model <id>                 → Cambia a chat directo con un solo modelo (sin orquestador, hot-swap automático)
   • /model manager              → Regresa al Orquestador `ti_manager` manteniendo su sesión
@@ -1365,7 +1380,7 @@ NAVEGACIÓN, RAZONAMIENTO Y SESIÓN
   • /plan                       → Muestra la barra de avance y `.harness/PLAN.md`
   • /resume [instrucción]       → Reanuda `.harness/manager_session.json` (y ejecuta la instrucción si se incluye)
   • /clear                      → Limpia memoria del modo activo (y sesión guardada en modo Orquestador)
-  • /exit  (o /quit)            → Sale del TUI restaurando la terminal intacta
+  • /exit  (o /quit, Ctrl+D)    → Sale del TUI restaurando la terminal (detiene los procesos `bg_start` de la sesión)
 
 SEGURIDAD Y DESHACER
   • /permissions [modo]         → auto (pregunta lo peligroso) · ask · read_only · yolo
