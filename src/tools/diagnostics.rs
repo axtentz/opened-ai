@@ -120,7 +120,40 @@ pub async fn run_post_edit_diagnostics(workspace: &Path, file_path: &Path) -> St
             ),
             None => "✅ [Diagnóstico Post-Edición] Estructura y delimitadores `.rs` balanceados correctamente.".to_string(),
         },
-        "ts" | "tsx" | "jsx" | "c" | "cpp" | "h" | "hpp" | "go" | "css" | "java" | "cs" | "kt" => {
+        "go" => {
+            if let Some(err) = check_balanced_delimiters(&raw, Lang::CLike) {
+                return format!(
+                    "❌ [Diagnóstico Post-Edición: DELIMITADORES DESBALANCEADOS (.go)] {}\n\
+                     👉 Acción requerida: Revisa las líneas editadas con `read_file` y corrige con `apply_diff`.",
+                    err
+                );
+            }
+            // `gofmt -l -e`: errores de sintaxis (exit != 0) y si el archivo no respeta el formato
+            // estándar (tabs). Es rápido y no compila; si no está instalado se omite.
+            let path_str = file_path.to_string_lossy().to_string();
+            if let Ok(out) = proc::run_args("gofmt", &["-l", "-e", &path_str], workspace, CHECK_TIMEOUT).await {
+                if !out.timed_out && out.code.is_some() {
+                    if out.code != Some(0) {
+                        let msg: String = out.stderr.lines().take(6).collect::<Vec<_>>().join("\n");
+                        return format!(
+                            "❌ [Diagnóstico Post-Edición: SYNTAX ERROR GO (`gofmt -e`)]\n{}\n\
+                             👉 Acción requerida: Corrige el error de sintaxis Go.",
+                            msg
+                        );
+                    }
+                    if !out.stdout.trim().is_empty() {
+                        return format!(
+                            "⚠️ [Diagnóstico Post-Edición] Sintaxis Go OK, pero el formato no es gofmt (indentación con tabs). \
+                             Ejecuta `gofmt -w {}` con `shell_exec` antes de terminar.",
+                            path_str
+                        );
+                    }
+                    return "✅ [Diagnóstico Post-Edición] Sintaxis y formato Go verificados (`gofmt` OK).".to_string();
+                }
+            }
+            "✅ [Diagnóstico Post-Edición] Estructura y delimitadores `.go` balanceados correctamente.".to_string()
+        }
+        "ts" | "tsx" | "jsx" | "c" | "cpp" | "h" | "hpp" | "css" | "java" | "cs" | "kt" => {
             match check_balanced_delimiters(&raw, Lang::CLike) {
                 Some(err) => format!(
                     "❌ [Diagnóstico Post-Edición: DELIMITADORES DESBALANCEADOS (.{})] {}\n\

@@ -127,6 +127,65 @@ fn leading_ws(s: &str) -> &str {
     &s[..s.len() - s.trim_start().len()]
 }
 
+/// Estilo de indentación dominante de un bloque: tabs (Go, Makefiles) o N espacios.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IndentStyle {
+    Tabs,
+    Spaces(usize),
+}
+
+impl IndentStyle {
+    /// `None` si ninguna línea está indentada.
+    fn detect<'a>(lines: impl Iterator<Item = &'a str>) -> Option<Self> {
+        let (mut tabs, mut spaces) = (0usize, 0usize);
+        let mut unit = 0usize;
+        for l in lines.filter(|l| !l.trim().is_empty()) {
+            let ws = leading_ws(l);
+            if ws.starts_with('\t') {
+                tabs += 1;
+            } else if ws.starts_with(' ') {
+                spaces += 1;
+                unit = gcd(unit, ws.len());
+            }
+        }
+        match (tabs, spaces) {
+            (0, 0) => None,
+            (t, s) if t >= s => Some(IndentStyle::Tabs),
+            // Alineaciones de 1 espacio (` * ` en comentarios) no definen la unidad
+            _ => Some(IndentStyle::Spaces(if (2..=8).contains(&unit) { unit } else { 4 })),
+        }
+    }
+
+    fn unit(self) -> usize {
+        match self {
+            IndentStyle::Tabs => 4,
+            IndentStyle::Spaces(n) => n,
+        }
+    }
+
+    /// Niveles de indentación de `ws` (un tab cuenta como un nivel).
+    fn levels(self, ws: &str) -> usize {
+        let unit = self.unit();
+        let width: usize = ws.chars().map(|c| if c == '\t' { unit } else { 1 }).sum();
+        width / unit
+    }
+
+    fn render(self, levels: usize) -> String {
+        match self {
+            IndentStyle::Tabs => "\t".repeat(levels),
+            IndentStyle::Spaces(n) => " ".repeat(n * levels),
+        }
+    }
+}
+
+fn gcd(a: usize, b: usize) -> usize {
+    if b == 0 {
+        a
+    } else {
+        gcd(b, a % b)
+    }
+}
+
 /// Aplica un SEARCH/REPLACE sobre `original` (normalizado a `\n`).
 /// - `search` vacío → error (antes insertaba al inicio del archivo).
 /// - Coincidencia exacta múltiple → `Ambiguous` salvo `replace_all`.
@@ -200,6 +259,15 @@ pub fn apply_search_replace(
             let search_indent = leading_ws(s_lines[first_idx]).to_string();
             let file_indent = leading_ws(orig_lines[start + first_idx]).to_string();
             let replace_trimmed = replace.trim_matches('\n');
+            let model_style = IndentStyle::detect(s_lines.iter().copied().chain(replace_trimmed.split('\n')));
+            let file_style = IndentStyle::detect(orig_lines[start..end].iter().copied())
+                .or_else(|| IndentStyle::detect(orig_lines.iter().copied()));
+            // Estilos distintos (p. ej. el modelo manda 4 espacios y el archivo Go usa tabs):
+            // se convierte por niveles para no dejar indentación mezclada (`\t    x`).
+            let convert = match (model_style, file_style) {
+                (Some(m), Some(f)) if m != f => Some((m, f)),
+                _ => None,
+            };
             let new_lines: Vec<String> = if replace_trimmed.is_empty() {
                 Vec::new()
             } else {
@@ -208,6 +276,10 @@ pub fn apply_search_replace(
                     .map(|l| {
                         if l.trim().is_empty() {
                             String::new()
+                        } else if let Some((m, f)) = convert {
+                            let rel = m.levels(leading_ws(l)) as isize - m.levels(&search_indent) as isize;
+                            let base = f.levels(&file_indent) as isize;
+                            format!("{}{}", f.render((base + rel).max(0) as usize), l.trim_start())
                         } else if let Some(rest) = l.strip_prefix(search_indent.as_str()) {
                             format!("{}{}", file_indent, rest)
                         } else {
@@ -251,6 +323,35 @@ mod tests {
         let (out, kind, _) = apply_search_replace(orig, search, replace, false).unwrap();
         assert_eq!(kind, DiffMatch::Whitespace);
         assert_eq!(out, "impl A {\n    fn one() -> i32 {\n        10\n    }\n}\n");
+    }
+
+    #[test]
+    fn spaces_from_model_become_tabs_in_go_file() {
+        // gofmt: tabs. El modelo pequeño manda 4 espacios en search y replace (con anidación).
+        let orig = "package main\n\nfunc sum(xs []int) int {\n\ttotal := 0\n\tfor _, x := range xs {\n\t\ttotal += x\n\t}\n\treturn total\n}\n";
+        let search = "    for _, x := range xs {\n        total += x\n    }";
+        let replace = "    for _, x := range xs {\n        if x > 0 {\n            total += x\n        }\n    }";
+        let (out, kind, _) = apply_search_replace(orig, search, replace, false).unwrap();
+        assert_eq!(kind, DiffMatch::Whitespace);
+        assert_eq!(
+            out,
+            "package main\n\nfunc sum(xs []int) int {\n\ttotal := 0\n\tfor _, x := range xs {\n\t\tif x > 0 {\n\t\t\ttotal += x\n\t\t}\n\t}\n\treturn total\n}\n"
+        );
+        assert!(!out.contains("\t "), "sin indentación mezclada");
+    }
+
+    #[test]
+    fn tabs_from_model_become_spaces_and_same_style_is_untouched() {
+        let orig = "def f():\n    if a:\n        return 1\n    return 0\n";
+        let search = "\tif a:\n\t\treturn 1";
+        let replace = "\tif a:\n\t\tlog()\n\t\treturn 1";
+        let (out, _, _) = apply_search_replace(orig, search, replace, false).unwrap();
+        assert_eq!(out, "def f():\n    if a:\n        log()\n        return 1\n    return 0\n");
+
+        // Mismo estilo, distinta profundidad: se conserva el comportamiento por prefijo
+        let orig = "impl A {\n    fn one() {\n        x();\n    }\n}\n";
+        let (out, _, _) = apply_search_replace(orig, "fn one() {\n    x();\n}", "fn one() {\n    y();\n}", false).unwrap();
+        assert_eq!(out, "impl A {\n    fn one() {\n        y();\n    }\n}\n");
     }
 
     #[test]
