@@ -206,6 +206,10 @@ pub struct AgentConfig {
     pub auto_compact_context: Option<bool>,
     #[serde(default)]
     pub compact_threshold_tokens: Option<usize>,
+    /// Contexto máximo de este agente en tokens (por defecto `context_budget.max_context_tokens`).
+    /// Útil cuando cada modelo se sirve con un `-c` distinto (modelos pequeños, Router Mode).
+    #[serde(default)]
+    pub max_context_tokens: Option<usize>,
     #[serde(default)]
     pub max_report_chars: Option<usize>,
     #[serde(default)]
@@ -221,6 +225,11 @@ pub struct AgentConfig {
 }
 
 impl AgentConfig {
+    /// Límite de contexto configurado para este agente (sin consultar al servidor).
+    pub fn context_limit(&self, global: usize) -> usize {
+        self.max_context_tokens.filter(|&n| n > 0).unwrap_or(global)
+    }
+
     /// Body extra efectivo (incluye la traducción de `reasoning_budget: 0`).
     pub fn effective_extra_body(&self) -> Option<Value> {
         let mut body = self.extra_body.clone().unwrap_or(Value::Null);
@@ -364,10 +373,11 @@ impl HarnessConfig {
                     ));
                 }
             }
-            if a.max_tokens >= self.context_budget.max_context_tokens {
+            let ctx = a.context_limit(self.context_budget.max_context_tokens);
+            if a.max_tokens >= ctx {
                 errors.push(format!(
                     "agente `{}`: max_tokens ({}) >= max_context_tokens ({})",
-                    name, a.max_tokens, self.context_budget.max_context_tokens
+                    name, a.max_tokens, ctx
                 ));
             }
         }
@@ -664,6 +674,25 @@ mod tests {
         let body = a.effective_extra_body().unwrap();
         assert_eq!(body["top_k"], 20);
         assert_eq!(body["chat_template_kwargs"]["enable_thinking"], false);
+    }
+
+    #[test]
+    fn per_agent_context_limit_overrides_global_in_validation() {
+        let mut cfg = sample_config();
+        cfg.context_budget.max_context_tokens = 16384;
+        cfg.context_budget.soft_limit_tokens = 10000;
+        let a = cfg.agents.values_mut().next().unwrap();
+        a.max_tokens = 4096;
+        a.max_context_tokens = Some(8192);
+        assert_eq!(a.context_limit(16384), 8192);
+        assert!(cfg.validate().is_ok());
+        let a = cfg.agents.values_mut().next().unwrap();
+        a.max_tokens = 8192;
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("max_tokens (8192) >= max_context_tokens (8192)"), "{}", err);
+        // Sin override se usa el global
+        let a: AgentConfig = serde_yaml::from_str("model: m\n").unwrap();
+        assert_eq!(a.context_limit(16384), 16384);
     }
 
     #[test]

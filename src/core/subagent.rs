@@ -344,7 +344,11 @@ pub async fn run_disposable_subagent(
 
         // Compactación por umbral del agente (además del presupuesto duro del runtime)
         if agent_cfg.auto_compact_context.unwrap_or(false) {
-            let threshold = agent_cfg.compact_threshold_tokens.unwrap_or(16384);
+            let threshold = match agent_cfg.compact_threshold_tokens {
+                Some(t) => t,
+                // Sin umbral explícito: 16K o el 62% del contexto efectivo si es menor (8-16K)
+                None => 16384.min(runner.effective_context(&agent_cfg.model).await * 5 / 8),
+            };
             if resp.prompt_tokens >= threshold && messages.len() >= 6 {
                 let before_len = messages.len();
                 compact_ephemeral_history(&mut messages);

@@ -30,6 +30,15 @@ pub fn estimate_tokens(messages: &[ChatMessage]) -> usize {
     chars * 10 / 32 + messages.len() * 8
 }
 
+/// Estimación de tokens de los schemas de tools enviados en cada llamada.
+pub fn estimate_schema_tokens(tools: &Option<Vec<Value>>) -> usize {
+    tools
+        .as_ref()
+        .and_then(|t| serde_json::to_string(t).ok())
+        .map(|s| s.len() * 10 / 32)
+        .unwrap_or(0)
+}
+
 /// Recorta salidas de herramientas antiguas (conserva las `keep_last` más recientes intactas).
 pub fn shrink_tool_outputs(messages: &mut [ChatMessage], keep_last: usize, max_chars: usize) -> bool {
     let tool_idx: Vec<usize> = messages
@@ -90,11 +99,26 @@ impl<'a> AgentRunner<'a> {
         }
     }
 
-    /// Límite efectivo de prompt: min(config, n_ctx real) − respuesta − margen.
-    async fn prompt_budget(&self, model: &str, max_tokens: usize) -> usize {
-        let cfg_max = self.config.context_budget.max_context_tokens;
+    /// Contexto efectivo: min(límite del agente o global, `n_ctx` real del servidor).
+    pub async fn effective_context(&self, model: &str) -> usize {
+        let global = self.config.context_budget.max_context_tokens;
+        let cfg_max = self
+            .config
+            .agents
+            .get(&self.agent)
+            .map(|a| a.context_limit(global))
+            .unwrap_or(global);
         let real = self.client.cached_context_size(model).await.unwrap_or(cfg_max);
-        cfg_max.min(real).saturating_sub(max_tokens + 512).max(2048)
+        cfg_max.min(real)
+    }
+
+    /// Límite efectivo de prompt: contexto efectivo − respuesta − schemas de tools − margen.
+    /// Los schemas viajan en cada llamada: con ventanas de 8-16K pueden ser una parte grande.
+    async fn prompt_budget(&self, model: &str, max_tokens: usize, tools: &Option<Vec<Value>>) -> usize {
+        self.effective_context(model)
+            .await
+            .saturating_sub(max_tokens + 512 + estimate_schema_tokens(tools))
+            .max(1024)
     }
 
     fn fit_to_budget(messages: &mut Vec<ChatMessage>, budget: usize) -> bool {
@@ -115,7 +139,7 @@ impl<'a> AgentRunner<'a> {
     /// Llama al LLM con control de presupuesto y un reintento tras compactar si el servidor
     /// reporta desborde de contexto.
     pub async fn call_llm(&self, messages: &mut Vec<ChatMessage>, p: &LlmParams<'_>) -> Result<LlmResponse> {
-        let budget = self.prompt_budget(p.model, p.max_tokens).await;
+        let budget = self.prompt_budget(p.model, p.max_tokens, &p.tools).await;
         if Self::fit_to_budget(messages, budget) {
             tui_hud::push_notice(
                 self.depth,
@@ -157,10 +181,11 @@ impl<'a> AgentRunner<'a> {
                     }
                     return Ok(r);
                 }
-                Err(e) if attempt == 0 && e.downcast_ref::<ContextOverflow>().is_some() => {
+                Err(e) if attempt < 2 && e.downcast_ref::<ContextOverflow>().is_some() => {
                     attempt += 1;
                     tui_hud::push_notice(self.depth, true, "⚠️ Contexto excedido en el servidor; compactando y reintentando.");
-                    Self::fit_to_budget(messages, budget / 2);
+                    // 1er reintento a la mitad del presupuesto, 2º a un cuarto
+                    Self::fit_to_budget(messages, budget >> attempt);
                     if messages.len() >= 6 {
                         compact_ephemeral_history(messages);
                     }
@@ -226,6 +251,19 @@ impl<'a> AgentRunner<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tool_schemas_count_toward_the_prompt_budget() {
+        let names: Vec<String> = ["read_file", "apply_diff", "write_file", "shell_exec", "search_code", "list_files"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let tools = Some(crate::tools::get_tools_schema(&names));
+        let t = estimate_schema_tokens(&tools);
+        // Varios cientos de tokens solo en schemas: en una ventana de 8K no es despreciable
+        assert!(t > 300, "schemas estimados: {}", t);
+        assert_eq!(estimate_schema_tokens(&None), 0);
+    }
 
     #[test]
     fn shrink_keeps_recent_outputs() {

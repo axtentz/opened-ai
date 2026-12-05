@@ -560,7 +560,14 @@ pub async fn run_orchestrator_with_session(
 
         // Compactación por umbral del manager (además del presupuesto duro del runtime)
         let compact_enabled = mgr_cfg.auto_compact_context.unwrap_or(true);
-        let threshold = mgr_cfg.compact_threshold_tokens.unwrap_or(config.context_budget.soft_limit_tokens);
+        let threshold = match mgr_cfg.compact_threshold_tokens {
+            Some(t) => t,
+            // Sin umbral explícito: soft limit, acotado al 75% del contexto efectivo real
+            None => config
+                .context_budget
+                .soft_limit_tokens
+                .min(runner.effective_context(&mgr_cfg.model).await * 3 / 4),
+        };
         let current = resp.prompt_tokens.max(estimate_tokens(&session.messages));
         if compact_enabled && current >= threshold && session.messages.len() >= 6 {
             let before_len = session.messages.len();
