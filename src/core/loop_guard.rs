@@ -25,13 +25,31 @@ fn re_xml_param() -> &'static Regex {
 /// Reconoce, en orden: `<tool_call>{json}</tool_call>` (Hermes/Qwen), `<function=x><parameter=y>`
 /// (Qwen3-Coder XML) y, solo si el nombre está en `allowed`, bloques ```json {"name":…}```.
 /// Esto último evita ejecutar por accidente un ejemplo JSON incluido en una respuesta final.
+/// Un objeto JSON suelto que ocupa TODA la respuesta (`{"name":…,"arguments":…}`) también se
+/// acepta si la tool está permitida: los modelos de 1-4B lo emiten así a menudo.
+///
+/// Los `tool_calls` nativos siempre tienen prioridad; si sus `arguments` traen errores típicos
+/// de modelos pequeños (saltos de línea sin escapar, `\s` inválido, comas finales) se reparan.
+/// Nunca se "completa" un JSON truncado: ejecutar un `write_file` a medias sería peor que pedir
+/// un reintento.
 pub fn extract_tolerant_tool_calls(
     content: &str,
     existing: &[ToolCall],
     allowed: &[String],
 ) -> Vec<ToolCall> {
     if !existing.is_empty() {
-        return existing.to_vec();
+        return existing
+            .iter()
+            .map(|tc| {
+                let mut tc = tc.clone();
+                if serde_json::from_str::<Value>(tc.function.arguments.trim()).is_err() {
+                    if let Some(v) = repair_json(&tc.function.arguments).filter(|v| v.is_object()) {
+                        tc.function.arguments = v.to_string();
+                    }
+                }
+                tc
+            })
+            .collect();
     }
 
     let mut extracted: Vec<ToolCall> = re_tool_call_tag()
@@ -66,15 +84,127 @@ pub fn extract_tolerant_tool_calls(
         return extracted;
     }
 
-    re_code_fence()
+    let is_allowed = |tc: &ToolCall| allowed.iter().any(|a| a == &tc.function.name);
+    extracted = re_code_fence()
         .captures_iter(content)
         .filter_map(|cap| parse_json_tool_block(&cap[1]))
-        .filter(|tc| allowed.iter().any(|a| a == &tc.function.name))
-        .collect()
+        .filter(is_allowed)
+        .collect();
+    if !extracted.is_empty() {
+        return extracted;
+    }
+
+    // Objeto JSON suelto que es toda la respuesta (sin etiquetas ni fences)
+    let whole = content.trim();
+    if whole.starts_with('{') && whole.ends_with('}') {
+        if let Some(tc) = parse_json_tool_block(whole).filter(is_allowed) {
+            return vec![tc];
+        }
+    }
+    Vec::new()
+}
+
+/// Reintentos que se conceden a un modelo cuya tool call en texto no se pudo interpretar.
+pub const MAX_MALFORMED_TOOL_RETRIES: usize = 2;
+
+/// Repara errores frecuentes de JSON en modelos pequeños sin inventar contenido:
+/// - saltos de línea, tabs y retornos de carro crudos dentro de strings → escapados;
+/// - `\'` → `'`, y otros escapes inválidos (`\s`, `\d`…) → barra invertida literal;
+/// - comas finales antes de `}` o `]`.
+///
+/// Devuelve `None` si tras reparar sigue sin ser JSON válido (p. ej. truncado).
+pub fn repair_json(raw: &str) -> Option<Value> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let mut out = String::with_capacity(raw.len() + 16);
+    let mut in_string = false;
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if in_string {
+            match c {
+                '"' => {
+                    in_string = false;
+                    out.push(c);
+                }
+                '\\' => match chars.peek().copied() {
+                    Some(n @ ('"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't' | 'u')) => {
+                        out.push('\\');
+                        out.push(n);
+                        chars.next();
+                    }
+                    Some('\'') => {
+                        out.push('\'');
+                        chars.next();
+                    }
+                    _ => out.push_str("\\\\"),
+                },
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+                _ => out.push(c),
+            }
+        } else {
+            match c {
+                '"' => {
+                    in_string = true;
+                    out.push(c);
+                }
+                '}' | ']' => {
+                    let trimmed_len = out.trim_end().len();
+                    if out[..trimmed_len].ends_with(',') {
+                        out.truncate(trimmed_len - 1);
+                    }
+                    out.push(c);
+                }
+                _ => out.push(c),
+            }
+        }
+    }
+    if in_string {
+        return None;
+    }
+    serde_json::from_str(&out).ok()
+}
+
+fn parse_lenient(raw: &str) -> Option<Value> {
+    serde_json::from_str(raw.trim()).ok().or_else(|| repair_json(raw))
+}
+
+fn re_named_tool_json() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| Regex::new(r#""(?:name|tool)"\s*:\s*"([A-Za-z0-9_\-]+)""#).unwrap())
+}
+
+/// Si la respuesta parece un intento de tool call que no se pudo interpretar (JSON roto,
+/// etiqueta sin cerrar, formato inventado), devuelve el mensaje correctivo para el modelo.
+/// Así el bucle pide un reintento en vez de tomar el intento fallido como respuesta final.
+pub fn malformed_tool_call_hint(content: &str, allowed: &[String]) -> Option<String> {
+    let has_tag = content.contains("<tool_call>")
+        || content.contains("</tool_call>")
+        || content.contains("<function=")
+        || content.contains("<tool_code>");
+    let named_tool = re_named_tool_json()
+        .captures_iter(content)
+        .map(|c| c[1].to_string())
+        .find(|n| allowed.iter().any(|a| a == n));
+    if !has_tag && named_tool.is_none() {
+        return None;
+    }
+    let which = named_tool.map(|n| format!(" (`{}`)", n)).unwrap_or_default();
+    Some(format!(
+        "[ERROR FORMATO DE HERRAMIENTA]: Intentaste invocar una herramienta{} pero la llamada no es válida: \
+         JSON mal formado, comillas sin escapar o etiqueta incompleta. Vuelve a emitir SOLO esa llamada con el \
+         mecanismo nativo de tool calls y `arguments` como objeto JSON válido (comillas dobles; saltos de línea \
+         como \\n dentro de strings). Si ya terminaste, responde el resumen final sin bloques de herramienta.",
+        which
+    ))
 }
 
 fn parse_json_tool_block(raw_json: &str) -> Option<ToolCall> {
-    let val: Value = serde_json::from_str(raw_json.trim()).ok()?;
+    let val: Value = parse_lenient(raw_json)?;
     let name = val
         .get("name")
         .or_else(|| val.get("tool"))
@@ -89,7 +219,11 @@ fn parse_json_tool_block(raw_json: &str) -> Option<ToolCall> {
         .unwrap_or_else(|| Value::Object(Map::new()));
 
     let arguments = if let Some(s) = args_val.as_str() {
-        s.to_string()
+        // `arguments` como string JSON: repararlo también si viene roto
+        match serde_json::from_str::<Value>(s.trim()) {
+            Ok(_) => s.to_string(),
+            Err(_) => repair_json(s).map(|v| v.to_string()).unwrap_or_else(|| s.to_string()),
+        }
     } else {
         serde_json::to_string(&args_val).ok()?
     };
@@ -207,5 +341,58 @@ mod tests {
         let a = extract_tolerant_tool_calls(tag, &[], &allowed);
         let b = extract_tolerant_tool_calls(tag, &[], &allowed);
         assert_ne!(a[0].id, b[0].id);
+    }
+
+    #[test]
+    fn repairs_small_model_json_without_completing_truncation() {
+        // Salto de línea crudo + escape inválido de regex + coma final
+        let raw = "{\"path\": \"a.go\", \"search\": \"func x() {\n\treturn \\d\n}\", }";
+        let v = repair_json(raw).expect("reparable");
+        assert_eq!(v["search"], "func x() {\n\treturn \\d\n}");
+        // `\'` → `'`
+        let v = repair_json(r#"{"q": "it\'s"}"#).unwrap();
+        assert_eq!(v["q"], "it's");
+        // Truncado: no se inventa el cierre
+        assert!(repair_json(r#"{"path": "a.rs", "content": "fn main() {"#).is_none());
+        assert!(repair_json(r#"{"path": "a.rs""#).is_none());
+    }
+
+    #[test]
+    fn native_tool_args_are_repaired_and_take_priority() {
+        let allowed = vec!["read_file".to_string()];
+        let native = ToolCall {
+            id: "c1".into(),
+            call_type: "function".into(),
+            function: FunctionCall { name: "read_file".into(), arguments: "{\"path\": \"a\nb\",}".into() },
+        };
+        // El contenido trae otra llamada en texto: la nativa gana
+        let content = r#"<tool_call>{"name":"read_file","arguments":{"path":"otro"}}</tool_call>"#;
+        let out = extract_tolerant_tool_calls(content, &[native], &allowed);
+        assert_eq!(out.len(), 1);
+        let args: Value = serde_json::from_str(&out[0].function.arguments).unwrap();
+        assert_eq!(args["path"], "a\nb");
+    }
+
+    #[test]
+    fn bare_json_and_broken_tags_are_recovered_or_flagged() {
+        let allowed = vec!["read_file".to_string(), "apply_diff".to_string()];
+        // JSON suelto como respuesta completa
+        let bare = r#"{"name": "read_file", "arguments": {"path": "main.go"}}"#;
+        let c = extract_tolerant_tool_calls(bare, &[], &allowed);
+        assert_eq!(c.len(), 1);
+        // JSON suelto de una tool NO permitida no se ejecuta
+        assert!(extract_tolerant_tool_calls(r#"{"name": "shell_exec", "arguments": {}}"#, &[], &allowed).is_empty());
+        // <tool_call> con salto de línea crudo dentro del string: se repara
+        let tag = "<tool_call>{\"name\":\"apply_diff\",\"arguments\":{\"path\":\"a.go\",\"search\":\"x\n\ty\"}}</tool_call>";
+        assert_eq!(extract_tolerant_tool_calls(tag, &[], &allowed).len(), 1);
+        // Truncado e irreparable → no hay llamada, pero sí aviso para pedir reintento
+        let broken = r#"<tool_call>{"name":"apply_diff","arguments":{"path":"a.go","search":"x"#;
+        assert!(extract_tolerant_tool_calls(broken, &[], &allowed).is_empty());
+        let hint = malformed_tool_call_hint(broken, &allowed).expect("aviso");
+        assert!(hint.contains("apply_diff"));
+        // Una respuesta final normal no dispara el aviso
+        assert!(malformed_tool_call_hint("Listo: corregí el bug en main.go.", &allowed).is_none());
+        // Un JSON de ejemplo con un `name` que no es tool tampoco
+        assert!(malformed_tool_call_hint(r#"Ejemplo: {"name": "Juan"}"#, &allowed).is_none());
     }
 }

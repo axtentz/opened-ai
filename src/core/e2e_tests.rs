@@ -255,3 +255,28 @@ async fn disallowed_tool_from_model_is_refused_inside_loop() {
     assert_eq!(rep.status, "COMPLETED");
     let _ = std::fs::remove_dir_all(&ws);
 }
+
+#[tokio::test]
+async fn malformed_text_tool_call_is_retried_not_taken_as_final() {
+    // Un modelo pequeño emite la tool call en texto con el JSON truncado; el bucle debe pedir
+    // reintento en vez de cerrar el subagente con ese texto como "respuesta final".
+    let (url, mock) = start_mock(vec![
+        sse_text(r#"<tool_call>{"name":"read_file","arguments":{"path":"a.txt"#),
+        sse_tool_call("read_file", json!({ "path": "a.txt" })),
+        sse_text("Listo: a.txt contiene hola"),
+    ])
+    .await;
+    let ws = tmp_ws("malformed");
+    std::fs::write(ws.join("a.txt"), "hola\n").unwrap();
+    let cfg = config(&url, EXPLORER);
+    let client = LlamaClient::new(cfg.server.clone()).unwrap();
+
+    let rep = run_disposable_subagent(&client, &cfg, &ws, "explorer", "lee a.txt", None).await.unwrap();
+    assert_eq!(rep.status, "COMPLETED");
+    assert!(rep.summary_deliverable.contains("Listo"));
+    let reqs = mock.requests.lock().unwrap();
+    assert_eq!(reqs.len(), 3);
+    let second = serde_json::to_string(&reqs[1]["messages"]).unwrap();
+    assert!(second.contains("ERROR FORMATO DE HERRAMIENTA"));
+    let _ = std::fs::remove_dir_all(&ws);
+}

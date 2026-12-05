@@ -1,7 +1,7 @@
 use crate::config::HarnessConfig;
 use crate::core::checkpoint;
 use crate::core::client::{repair_tool_pairs, sanitize_tool_calls_for_storage, ChatMessage, LlamaClient};
-use crate::core::loop_guard::extract_tolerant_tool_calls;
+use crate::core::loop_guard::{extract_tolerant_tool_calls, malformed_tool_call_hint, MAX_MALFORMED_TOOL_RETRIES};
 use crate::core::orchestrator::{
     format_plan_progress_bar, run_orchestrator_with_session, OrchestratorSession,
 };
@@ -1245,6 +1245,7 @@ async fn run_direct_single_model_turn(
     };
     let t_turn = Instant::now();
 
+    let mut malformed_retries = 0usize;
     for step in 1..=DIRECT_MODEL_MAX_STEPS {
         tui_hud::set_activity(format!("⚡ {} (Paso {}/{})", model_id, step, DIRECT_MODEL_MAX_STEPS));
 
@@ -1266,6 +1267,16 @@ async fn run_direct_single_model_turn(
         }
 
         let tool_calls = extract_tolerant_tool_calls(&resp.content, &resp.tool_calls, &allowed);
+
+        if tool_calls.is_empty() && malformed_retries < MAX_MALFORMED_TOOL_RETRIES {
+            if let Some(hint) = malformed_tool_call_hint(&resp.content, &allowed) {
+                malformed_retries += 1;
+                tui_hud::push_notice(0, true, &format!("⚠️ `{}`: tool call mal formada; pidiendo reintento.", model_id));
+                history.push(ChatMessage::assistant(&resp.content));
+                history.push(ChatMessage::user(hint));
+                continue;
+            }
+        }
 
         if tool_calls.is_empty() {
             history.push(ChatMessage::assistant(&resp.content));

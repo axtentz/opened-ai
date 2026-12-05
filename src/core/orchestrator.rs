@@ -1,7 +1,7 @@
 use crate::config::HarnessConfig;
 use crate::core::client::{sanitize_tool_calls_for_storage, ChatMessage, LlamaClient};
 use crate::core::events::{self, AgentEvent};
-use crate::core::loop_guard::extract_tolerant_tool_calls;
+use crate::core::loop_guard::{extract_tolerant_tool_calls, malformed_tool_call_hint, MAX_MALFORMED_TOOL_RETRIES};
 use crate::core::runtime::{estimate_tokens, AgentRunner, LlmParams};
 use crate::core::sandbox;
 use crate::core::subagent::{compact_ephemeral_history, run_disposable_subagent};
@@ -247,6 +247,7 @@ pub async fn run_orchestrator_with_session(
     let mut turns_since_progress = 0usize;
     let mut consecutive_subagent_stalls = 0usize;
     let mut continuations = 0usize;
+    let mut malformed_retries = 0usize;
     let mut partial_answer = String::new();
 
     let unlimited = mgr_cfg.max_iterations == 0;
@@ -290,6 +291,19 @@ pub async fn run_orchestrator_with_session(
                     "[SISTEMA]: tu respuesta se cortó por límite de tokens. Continúa exactamente donde quedaste.",
                 ));
                 continue;
+            }
+            if malformed_retries < MAX_MALFORMED_TOOL_RETRIES {
+                if let Some(hint) = malformed_tool_call_hint(&resp.content, &mgr_cfg.allowed_tools) {
+                    malformed_retries += 1;
+                    tui_hud::push_notice(
+                        0,
+                        true,
+                        &format!("⚠️ TI Manager: tool call mal formada; pidiendo reintento ({}/{}).", malformed_retries, MAX_MALFORMED_TOOL_RETRIES),
+                    );
+                    session.messages.push(ChatMessage::assistant(&resp.content));
+                    session.messages.push(ChatMessage::user(hint));
+                    continue;
+                }
             }
             let final_text = format!("{}{}", partial_answer, resp.content);
             session.messages.push(ChatMessage::assistant(&resp.content));

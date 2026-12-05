@@ -2,7 +2,7 @@ use crate::config::HarnessConfig;
 use crate::core::checkpoint::{create_git_checkpoint, get_git_diff_summary};
 use crate::core::client::{sanitize_tool_calls_for_storage, ChatMessage, LlamaClient};
 use crate::core::events::{self, AgentEvent};
-use crate::core::loop_guard::extract_tolerant_tool_calls;
+use crate::core::loop_guard::{extract_tolerant_tool_calls, malformed_tool_call_hint, MAX_MALFORMED_TOOL_RETRIES};
 use crate::core::runtime::{AgentRunner, LlmParams};
 use crate::interfaces::tui_hud;
 use crate::skills::match_triggered_skills;
@@ -177,6 +177,7 @@ pub async fn run_disposable_subagent(
     let mut steps_without_edit = 0usize;
     let mut verify_attempts = 0usize;
     let mut continuations = 0usize;
+    let mut malformed_retries = 0usize;
     let mut partial_answer = String::new();
     let mut api_hallucination: Option<(&'static EcosystemApiRule, usize)> = None;
     let mut last_content = String::new();
@@ -210,6 +211,21 @@ pub async fn run_disposable_subagent(
                     "[SISTEMA]: tu respuesta se cortó por límite de tokens. Continúa exactamente donde quedaste, más conciso.",
                 ));
                 continue;
+            }
+            // Intento de tool call ilegible (JSON roto, etiqueta incompleta): pedir reintento en vez
+            // de tomarlo como respuesta final. Frecuente en modelos de 1-4B.
+            if malformed_retries < MAX_MALFORMED_TOOL_RETRIES {
+                if let Some(hint) = malformed_tool_call_hint(&resp.content, &agent_cfg.allowed_tools) {
+                    malformed_retries += 1;
+                    tui_hud::push_notice(
+                        1,
+                        true,
+                        &format!("⚠️ @{}: tool call mal formada; pidiendo reintento ({}/{}).", agent_name, malformed_retries, MAX_MALFORMED_TOOL_RETRIES),
+                    );
+                    messages.push(ChatMessage::assistant(&resp.content));
+                    messages.push(ChatMessage::user(hint));
+                    continue;
+                }
             }
             let answer = format!("{}{}", partial_answer, resp.content).trim().to_string();
             partial_answer.clear();
