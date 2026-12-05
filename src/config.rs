@@ -532,6 +532,32 @@ pub fn user_config_dirs() -> Vec<PathBuf> {
     dirs
 }
 
+/// Resuelve un perfil con nombre (`--profile t480` / `OPENED_AI_PROFILE`) a
+/// `config.<nombre>.yaml|yml|json` en la carpeta de usuario o en `config/` junto al binario.
+/// No se buscan perfiles dentro del workspace: un repo ajeno no debe poder elegir tu config.
+pub fn resolve_profile(name: &str) -> Result<PathBuf> {
+    let name = name.trim();
+    if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        anyhow::bail!("Perfil inválido `{}`: usa solo letras, números, `-` o `_`", name);
+    }
+    let mut dirs = user_config_dirs();
+    if let Some(exe_dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())) {
+        dirs.push(exe_dir.join("config"));
+        dirs.push(exe_dir);
+    }
+    let mut searched = Vec::new();
+    for dir in dirs {
+        for ext in ["yaml", "yml", "json"] {
+            let candidate = dir.join(format!("config.{}.{}", name, ext));
+            if candidate.exists() {
+                return Ok(candidate);
+            }
+            searched.push(candidate.display().to_string());
+        }
+    }
+    anyhow::bail!("No se encontró el perfil `{}`. Buscado en:\n  {}", name, searched.join("\n  "))
+}
+
 fn first_non_empty_env(names: &[&str]) -> Option<String> {
     for n in names {
         if let Ok(val) = std::env::var(n) {

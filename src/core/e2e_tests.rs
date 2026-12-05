@@ -20,6 +20,8 @@ enum Reply {
 struct Mock {
     script: Mutex<VecDeque<Reply>>,
     requests: Mutex<Vec<Value>>,
+    /// Peticiones que no son `/chat/completions`: (línea de petición, body).
+    other: Mutex<Vec<(String, Value)>>,
 }
 
 fn sse_tool_call(name: &str, args: Value) -> Reply {
@@ -49,6 +51,7 @@ async fn start_mock(script: Vec<Reply>) -> (String, Arc<Mock>) {
     let mock = Arc::new(Mock {
         script: Mutex::new(script.into_iter().collect()),
         requests: Mutex::new(Vec::new()),
+        other: Mutex::new(Vec::new()),
     });
     let m = Arc::clone(&mock);
     tokio::spawn(async move {
@@ -81,11 +84,27 @@ async fn start_mock(script: Vec<Reply>) -> (String, Arc<Mock>) {
                     buf.extend_from_slice(&tmp[..n]);
                 }
                 let first_line = String::from_utf8_lossy(&buf[..head_end]).lines().next().unwrap_or("").to_string();
+                let body: Value = serde_json::from_slice(&buf[head_end + 4..head_end + 4 + clen]).unwrap_or(Value::Null);
                 if !first_line.contains("/chat/completions") {
-                    let _ = sock.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                    m.other.lock().unwrap().push((first_line.clone(), body.clone()));
+                    // Imita el Router Mode de llama-server: `/slots` exige `model` en el body y
+                    // `/props?model=` responde con el `n_ctx` del proceso hijo.
+                    let (code, payload) = if first_line.starts_with("POST /slots/") {
+                        if body["model"].is_string() { (200, "{}".to_string()) } else { (400, "{}".to_string()) }
+                    } else if first_line.starts_with("GET /props?model=") {
+                        (200, r#"{"default_generation_settings":{"n_ctx":8192}}"#.to_string())
+                    } else {
+                        (404, String::new())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        code,
+                        payload.len(),
+                        payload
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
                     return;
                 }
-                let body: Value = serde_json::from_slice(&buf[head_end + 4..head_end + 4 + clen]).unwrap_or(Value::Null);
                 m.requests.lock().unwrap().push(body);
                 let reply = m.script.lock().unwrap().pop_front().unwrap_or_else(|| sse_text("(sin guion)"));
                 let resp = match reply {
@@ -279,4 +298,41 @@ async fn malformed_text_tool_call_is_retried_not_taken_as_final() {
     let second = serde_json::to_string(&reqs[1]["messages"]).unwrap();
     assert!(second.contains("ERROR FORMATO DE HERRAMIENTA"));
     let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[tokio::test]
+async fn router_mode_slots_send_model_and_props_query_reads_n_ctx() {
+    let (url, mock) = start_mock(vec![]).await;
+    let mut cfg = config(&url, EXPLORER);
+    cfg.server.enable_slot_caching = true;
+    cfg.server.slots_url = format!("{}/slots", url.trim_end_matches("/v1"));
+    let client = LlamaClient::new(cfg.server.clone()).unwrap();
+
+    // `/upstream/...` (llama-swap) da 404 → cae a `/slots/0` con `model` en el body → 200
+    assert!(client.save_slot("mgr", 0, "m.bin").await.is_done());
+    assert!(client.restore_slot("mgr", 0, "m.bin").await.is_done());
+    // `n_ctx` del proceso hijo vía `/props?model=`
+    assert_eq!(client.model_context_size("mgr").await, Some(8192));
+
+    let other = mock.other.lock().unwrap();
+    let slot_req = other.iter().find(|(l, _)| l.starts_with("POST /slots/0?action=save")).expect("POST /slots");
+    assert_eq!(slot_req.1["model"], "mgr");
+    assert_eq!(slot_req.1["filename"], "m.bin");
+}
+
+#[tokio::test]
+async fn slot_failure_is_reported_not_silent() {
+    let (url, _mock) = start_mock(vec![]).await;
+    let mut cfg = config(&url, EXPLORER);
+    cfg.server.enable_slot_caching = true;
+    // Ruta que el mock no conoce → 404 en ambos intentos
+    cfg.server.slots_url = format!("{}/no-slots", url.trim_end_matches("/v1"));
+    let client = LlamaClient::new(cfg.server.clone()).unwrap();
+    match client.save_slot("mgr", 0, "m.bin").await {
+        crate::core::client::SlotOutcome::Failed(why) => assert!(why.contains("404")),
+        other => panic!("esperaba Failed, obtuve {:?}", other),
+    }
+    cfg.server.enable_slot_caching = false;
+    let client = LlamaClient::new(cfg.server.clone()).unwrap();
+    assert_eq!(client.save_slot("mgr", 0, "m.bin").await, crate::core::client::SlotOutcome::Skipped);
 }

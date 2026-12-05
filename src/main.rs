@@ -39,6 +39,11 @@ struct Cli {
     #[arg(short, long, global = true)]
     config: Option<PathBuf>,
 
+    /// Perfil con nombre: carga `config.<perfil>.yaml` de tu carpeta de config
+    /// (ej. `--profile t480`). También `OPENED_AI_PROFILE`. Incompatible con `--config`.
+    #[arg(long, global = true, conflicts_with = "config")]
+    profile: Option<String>,
+
     /// Directorio del proyecto sobre el que actuar (default: directorio actual)
     #[arg(short, long, global = true)]
     workspace: Option<PathBuf>,
@@ -193,7 +198,15 @@ async fn main() -> Result<()> {
     let trusted = resolve_trust(&cli, &workspace);
     sandbox::set_workspace_trusted(trusted);
 
-    let mut config = HarnessConfig::load_for_workspace(cli.config.as_deref(), Some(&workspace), trusted)?;
+    let profile = cli.profile.clone().or_else(|| {
+        std::env::var("OPENED_AI_PROFILE").ok().filter(|p| !p.trim().is_empty())
+    });
+    let config_path = match (&cli.config, profile.as_deref()) {
+        (Some(p), _) => Some(p.clone()),
+        (None, Some(name)) => Some(config::resolve_profile(name)?),
+        (None, None) => None,
+    };
+    let mut config = HarnessConfig::load_for_workspace(config_path.as_deref(), Some(&workspace), trusted)?;
     if let Some(srv) = cli.server.as_deref() {
         config.apply_server_override(srv);
     }

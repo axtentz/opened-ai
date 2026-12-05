@@ -438,10 +438,11 @@ impl LlamaClient {
     }
 
     /// Guarda el estado de la KV Cache del slot 0 (ej. antes de ejecutar un subagente).
-    /// Soporta tanto el proxy `/upstream/<model>/slots/<id>` de `llama-swap` como `/slots/<id>` directo.
-    pub async fn save_slot(&self, model: &str, slot_id: usize, filename: &str) -> Result<bool> {
+    /// Soporta el proxy `/upstream/<model>/slots/<id>` de `llama-swap`, `/slots/<id>` directo y
+    /// el Router Mode de llama-server (que exige `"model"` en el body).
+    pub async fn save_slot(&self, model: &str, slot_id: usize, filename: &str) -> SlotOutcome {
         if !self.cfg.enable_slot_caching {
-            return Ok(false);
+            return SlotOutcome::Skipped;
         }
         if let Ok(running) = self.running_models().await {
             if !running.is_empty()
@@ -449,83 +450,69 @@ impl LlamaClient {
                     .iter()
                     .any(|(m, state)| m == model && state == "ready")
             {
-                return Ok(false);
+                return SlotOutcome::Skipped;
             }
         }
-        let upstream_url = format!(
-            "{}/upstream/{}/slots/{}?action=save",
-            self.server_root_url(),
-            model,
-            slot_id
-        );
-        let payload = json!({ "filename": filename });
-        if let Ok(resp) = self
-            .authed(self.http.post(&upstream_url))
-            .json(&payload)
-            .timeout(Duration::from_secs(30))
-            .send()
-            .await
-        {
-            if resp.status().is_success() {
-                return Ok(true);
-            }
-            if resp.status().as_u16() != 404 {
-                return Ok(false);
-            }
-        }
-        let direct_url = format!(
-            "{}/{}?action=save",
-            self.cfg.slots_url.trim_end_matches('/'),
-            slot_id
-        );
-        let res = self
-            .authed(self.http.post(&direct_url))
-            .json(&payload)
-            .timeout(Duration::from_secs(30))
-            .send()
-            .await;
-        Ok(res.map(|r| r.status().is_success()).unwrap_or(false))
+        self.slot_action(model, slot_id, filename, "save", Duration::from_secs(30)).await
     }
 
     /// Restaura el estado de la KV Cache del slot 0 (ej. al volver al TI Manager).
-    pub async fn restore_slot(&self, model: &str, slot_id: usize, filename: &str) -> Result<bool> {
+    pub async fn restore_slot(&self, model: &str, slot_id: usize, filename: &str) -> SlotOutcome {
         if !self.cfg.enable_slot_caching {
-            return Ok(false);
+            return SlotOutcome::Skipped;
         }
+        // Restaurar lee del disco: en equipos lentos (HDD, portátiles) puede tardar
         let restore_timeout = Duration::from_secs(self.cfg.timeout_seconds.max(180));
+        self.slot_action(model, slot_id, filename, "restore", restore_timeout).await
+    }
+
+    async fn slot_action(&self, model: &str, slot_id: usize, filename: &str, action: &str, timeout: Duration) -> SlotOutcome {
+        // `model` en el body: llama-server en Router Mode lo usa para elegir el proceso hijo;
+        // llama-server directo y llama-swap ignoran el campo.
+        let payload = json!({ "filename": filename, "model": model });
         let upstream_url = format!(
-            "{}/upstream/{}/slots/{}?action=restore",
+            "{}/upstream/{}/slots/{}?action={}",
             self.server_root_url(),
             model,
-            slot_id
+            slot_id,
+            action
         );
-        let payload = json!({ "filename": filename });
         if let Ok(resp) = self
             .authed(self.http.post(&upstream_url))
             .json(&payload)
-            .timeout(restore_timeout)
+            .timeout(timeout)
             .send()
             .await
         {
-            if resp.status().is_success() {
-                return Ok(true);
+            let status = resp.status();
+            if status.is_success() {
+                return SlotOutcome::Done;
             }
-            if resp.status().as_u16() != 404 {
-                return Ok(false);
+            if status.as_u16() != 404 {
+                return SlotOutcome::Failed(format!("HTTP {} en {}", status.as_u16(), upstream_url));
             }
         }
         let direct_url = format!(
-            "{}/{}?action=restore",
+            "{}/{}?action={}",
             self.cfg.slots_url.trim_end_matches('/'),
-            slot_id
+            slot_id,
+            action
         );
-        let res = self
+        match self
             .authed(self.http.post(&direct_url))
             .json(&payload)
-            .timeout(Duration::from_secs(30))
+            .timeout(timeout)
             .send()
-            .await;
-        Ok(res.map(|r| r.status().is_success()).unwrap_or(false))
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => SlotOutcome::Done,
+            Ok(resp) => {
+                let status = resp.status().as_u16();
+                let body: String = resp.text().await.unwrap_or_default().chars().take(160).collect();
+                SlotOutcome::Failed(format!("HTTP {} en {} {}", status, direct_url, body.trim()))
+            }
+            Err(e) => SlotOutcome::Failed(format!("{}: {}", direct_url, e)),
+        }
     }
 
     /// Verifica qué modelos están registrados en llama-swap
@@ -628,12 +615,19 @@ impl LlamaClient {
     /// Consulta `/upstream/<modelo>/props` (y `/props` como fallback) para leer el `n_ctx` real del servidor.
     pub async fn model_context_size(&self, model: &str) -> Option<usize> {
         let root = self.server_root_url();
-        for url in [
-            format!("{}/upstream/{}/props", root, model),
-            format!("{}/props", root),
+        // llama-swap (`/upstream`), Router Mode de llama-server (`/props?model=`, que elige el
+        // proceso hijo) y llama-server directo (`/props`, ignora la query).
+        for (url, query) in [
+            (format!("{}/upstream/{}/props", root, model), None),
+            (format!("{}/props", root), Some(model)),
+            (format!("{}/props", root), None),
         ] {
+            let mut req = self.http.get(&url);
+            if let Some(m) = query {
+                req = req.query(&[("model", m)]);
+            }
             let Ok(resp) = self
-                .authed(self.http.get(&url))
+                .authed(req)
                 .timeout(Duration::from_secs(3))
                 .send()
                 .await
@@ -650,6 +644,22 @@ impl LlamaClient {
             }
         }
         None
+    }
+}
+
+/// Resultado de guardar/restaurar el slot KV del manager.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SlotOutcome {
+    Done,
+    /// Caché desactivada o modelo aún no cargado: no había nada que hacer.
+    Skipped,
+    /// El backend rechazó la acción o no la soporta (sin `--slot-save-path`, Router Mode antiguo…).
+    Failed(String),
+}
+
+impl SlotOutcome {
+    pub fn is_done(&self) -> bool {
+        matches!(self, SlotOutcome::Done)
     }
 }
 

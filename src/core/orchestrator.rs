@@ -1,5 +1,5 @@
 use crate::config::HarnessConfig;
-use crate::core::client::{sanitize_tool_calls_for_storage, ChatMessage, LlamaClient};
+use crate::core::client::{sanitize_tool_calls_for_storage, ChatMessage, LlamaClient, SlotOutcome};
 use crate::core::events::{self, AgentEvent};
 use crate::core::loop_guard::{extract_tolerant_tool_calls, malformed_tool_call_hint, MAX_MALFORMED_TOOL_RETRIES};
 use crate::core::runtime::{estimate_tokens, AgentRunner, LlmParams};
@@ -19,6 +19,22 @@ const SESSION_VERSION: u32 = 2;
 const STAGNATION_WARN_TURNS: usize = 5;
 const STAGNATION_HARD_STOP: usize = 10;
 const MAX_LENGTH_CONTINUATIONS: usize = 2;
+
+/// Avisa una sola vez por proceso de que la caché KV del manager no funciona con este backend.
+/// El turno sigue sin ella: solo se pierde la reutilización del prefijo tras cada delegación.
+fn warn_slot_cache_once(why: &str) {
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        tui_hud::push_notice(
+            0,
+            true,
+            &format!(
+                "⚠️ Caché KV del manager no disponible ({}); se continúa sin ella. Si tu backend no soporta /slots, usa `server.enable_slot_caching: false`.",
+                why
+            ),
+        );
+    }
+}
 
 pub struct OrchestratorSummary {
     pub final_response: String,
@@ -383,7 +399,11 @@ pub async fn run_orchestrator_with_session(
                 tui_hud::set_activity(format!("💾 Guardando slot KV ({})…", mgr_cfg.model));
                 // Si no se guardó (modelo no listo, caché desactivada) no se restaura: un .bin viejo
                 // de una delegación anterior corrompería el contexto del manager.
-                let slot_saved = client.save_slot(&mgr_cfg.model, 0, MANAGER_SLOT_FILE).await.unwrap_or(false);
+                let slot = client.save_slot(&mgr_cfg.model, 0, MANAGER_SLOT_FILE).await;
+                if let SlotOutcome::Failed(why) = &slot {
+                    warn_slot_cache_once(why);
+                }
+                let slot_saved = slot.is_done();
                 tui_hud::set_activity(format!("🤖 Delegando → @{}", target_agent));
                 events::emit(AgentEvent::ToolStart {
                     id: tc.id.clone(),
@@ -407,7 +427,9 @@ pub async fn run_orchestrator_with_session(
 
                 if slot_saved {
                     tui_hud::set_activity(format!("♻️ Restaurando slot KV ({})…", mgr_cfg.model));
-                    let _ = client.restore_slot(&mgr_cfg.model, 0, MANAGER_SLOT_FILE).await;
+                    if let SlotOutcome::Failed(why) = client.restore_slot(&mgr_cfg.model, 0, MANAGER_SLOT_FILE).await {
+                        warn_slot_cache_once(&why);
+                    }
                 }
                 tui_hud::sync_plan(workspace);
 
