@@ -127,6 +127,16 @@ else
   echo "Se conserva configuración existente en: ${TARGET_CONFIG} (usa --force-config o --server para actualizarla)."
 fi
 
+# Perfiles con nombre (config.<perfil>.yaml → `oai --profile <perfil>`): se copian si no existen
+for PROFILE_SRC in "${REPO_DIR}"/config/config.*.yaml; do
+  [[ -f "$PROFILE_SRC" ]] || continue
+  PROFILE_DST="${CONFIG_DIR}/$(basename "$PROFILE_SRC")"
+  if [[ ! -f "$PROFILE_DST" || "$FORCE_CONFIG" -eq 1 ]]; then
+    cp "$PROFILE_SRC" "$PROFILE_DST"
+    echo "Perfil instalado: ${PROFILE_DST}"
+  fi
+done
+
 echo ""
 echo "Instalación completada."
 case ":$PATH:" in

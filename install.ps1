@@ -73,6 +73,15 @@ if ((-not (Test-Path $TargetConfig)) -or $ForceConfig -or (-not [string]::IsNull
     Write-Host "Se conserva configuración existente en: $TargetConfig (usa -ForceConfig o -ServerHost para actualizarla)." -ForegroundColor Yellow
 }
 
+# Perfiles con nombre (config.<perfil>.yaml -> `oai --profile <perfil>`): se copian si no existen
+Get-ChildItem -Path (Join-Path $RepoDir "config") -Filter "config.*.yaml" | ForEach-Object {
+    $ProfileDst = Join-Path $ConfigDir $_.Name
+    if ((-not (Test-Path $ProfileDst)) -or $ForceConfig) {
+        Copy-Item -Force $_.FullName $ProfileDst
+        Write-Host "Perfil instalado: $ProfileDst" -ForegroundColor Green
+    }
+}
+
 Write-Host ""
 Write-Host "Instalación completada." -ForegroundColor Green
 & $DestBin agents

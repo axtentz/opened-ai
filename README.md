@@ -258,7 +258,7 @@ oai config-dump · oai agent-spec <agente>                    # config efectiva 
 ## 7. Configuración
 
 La config se busca en este orden:
-1. `--config` / `OPENED_AI_CONFIG`.
+1. `--config` / `OPENED_AI_CONFIG`, o `--profile <nombre>` / `OPENED_AI_PROFILE` (carga `config.<nombre>.yaml` de tu carpeta de config o de `config/` junto al binario).
 2. Si el workspace es de confianza: `.harness/config.yaml`, `config/config.local.yaml` u `opened-ai.yml`.
 3. `~/.config/opened-ai/config.yaml` (o `%LOCALAPPDATA%\opened-ai\` en Windows).
 4. La plantilla junto al binario.
@@ -270,6 +270,7 @@ Variables de entorno:
 | Variable | Uso |
 | :--- | :--- |
 | `OPENED_AI_CONFIG` | ruta de la config |
+| `OPENED_AI_PROFILE` | perfil con nombre (`config.<perfil>.yaml`), igual que `--profile` |
 | `OPENED_AI_HOST` · `OPENED_AI_BASE_URL` | URL del servidor (llama-swap / llama-server) |
 | `OPENED_AI_API_KEY` | API key del servidor |
 | `OPENED_AI_SERVE_TOKEN` | token de `oai serve` |
@@ -302,12 +303,44 @@ agents:
     model: "qwen38-distill"
     reasoning_budget: 0          # desactiva <think> (chat_template_kwargs.enable_thinking=false)
     extra_body: { top_k: 20 }    # parámetros propios del backend
+    max_context_tokens: 16384    # opcional: contexto propio del agente (por defecto el global)
     allowed_tools: [read_file, apply_diff, write_file, shell_exec]
 ```
 
+El presupuesto de contexto real de cada llamada es el menor entre `max_context_tokens` (del agente o
+global) y el `n_ctx` que reporta el servidor (`/props`, también en Router Mode con `?model=`), menos
+`max_tokens`, los schemas de tools y un margen. Si el servidor aun así reporta desborde, el harness
+compacta y reintenta.
+
+### 7.1. Hardware modesto y modelos pequeños (perfil `t480`)
+
+[`config/config.t480.yaml`](config/config.t480.yaml) es un perfil para portátiles sin GPU dedicada con
+modelos de 2-4B (por ejemplo un modelo general de ~2B y uno de código de ~3B) servidos por llama-server
+en Router Mode:
+
+```bash
+llama-server --models-dir ~/models --models-max 2 --jinja -c 16384 --port 8080
+oai --profile t480 chat
+```
+
+Qué cambia respecto a la config principal: contexto de 16K, timeouts largos para el prefill en CPU,
+caché de slots KV desactivada, cuatro agentes (`ti_manager`, `explorer`, `semi_sr_dev`, `qa_tester`),
+prompts cortos, thinking desactivado y verificación de Go en las reglas. Ajusta los `model:` a los ids
+de `GET /v1/models`.
+
+Pensado para modelos pequeños, el harness además:
+- Prioriza los `tool_calls` nativos (usa `--jinja`) y repara JSON típico de modelos pequeños (saltos de
+  línea sin escapar, escapes inválidos, comas finales). Si la llamada en texto sigue ilegible, se la
+  devuelve al modelo como error de formato para que la reintente, en vez de tomarla como respuesta final.
+- En `apply_diff`, acepta `search` con espacios aunque el archivo use tabs (Go) y re-indenta el
+  `replace` al estilo del archivo; si no encuentra el bloque, devuelve el fragmento más parecido.
+- Tras editar `.go`, corre `gofmt -l -e` si está instalado.
+- Con `enable_slot_caching: true`, envía `model` a `/slots` (Router Mode) y, si el backend no lo
+  soporta, avisa una vez y sigue sin caché.
+
 **Verificación por proyecto.** Crea `.harness/project.yaml` con:
 ```yaml
-verify_command: "cargo check -q"   # o "npm run -s typecheck", "pytest -q", …
+verify_command: "cargo check -q"   # o "go build ./... && go vet ./...", "npm run -s typecheck", "pytest -q", …
 ```
 
 Ver la plantilla completa y comentada en [`config/config.yaml`](config/config.yaml).

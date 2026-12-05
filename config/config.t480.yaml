@@ -1,0 +1,143 @@
+# ==============================================================================
+# OPENED-AI: Perfil ligero para portátiles sin GPU dedicada y modelos de 2-4B
+# (probado como objetivo: ThinkPad T480 con llama-server en Router Mode local).
+#
+# Uso:   oai --profile t480 ...        (o OPENED_AI_PROFILE=t480)
+# El instalador lo copia como config.t480.yaml en tu carpeta de configuración.
+#
+# Servidor sugerido (un proceso hijo por modelo, máximo 2 cargados a la vez):
+#   llama-server --models-dir <carpeta-gguf> --models-max 2 --jinja -c 16384 --port 8080
+# `--jinja` es importante: así el servidor traduce la plantilla del modelo a `tool_calls`
+# estándar de OpenAI, que es lo que mejor funciona con modelos pequeños.
+#
+# Ajusta `model:` de cada agente a los ids EXACTOS que devuelve GET http://127.0.0.1:8080/v1/models
+# ==============================================================================
+
+server:
+  base_url: "http://127.0.0.1:8080/v1"
+  slots_url: "http://127.0.0.1:8080/slots"
+  # Local en loopback: sin api_key. Si tu llama-server usa --api-key, ponla aquí o en OPENED_AI_API_KEY
+  api_key: ""
+  # En CPU el prefill de 10K tokens puede tardar minutos (más la carga del modelo en el router)
+  timeout_seconds: 900
+  stream_idle_timeout_seconds: 300
+  max_retries: 2
+  # Con 2 modelos pequeños el ahorro del slot KV no compensa el disco que escribe y lee
+  enable_slot_caching: false
+
+context_budget:
+  # Debe coincidir con el `-c` del servidor. Si el servidor tiene menos, el harness usa el
+  # `n_ctx` real (lo lee de /props?model=) y compacta antes.
+  max_context_tokens: 16384
+  soft_limit_tokens: 10000
+  strip_historical_thinking: true
+  # Salidas de consola más cortas: cada carácter es contexto que el modelo pequeño debe leer
+  max_shell_output_chars: 2500
+  shell_timeout_seconds: 300
+  auto_git_checkpoint: true
+  trace: true
+
+permissions:
+  mode: auto
+
+# Verificación que el harness ejecuta cuando un subagente editó archivos. Mejor por proyecto en
+# `.harness/project.yaml`, por ejemplo para Go:
+#   verify_command: "go build ./... && go vet ./..."
+# verify_command: "go build ./... && go vet ./..."
+
+# ==============================================================================
+# AGENTES: un modelo general (manager, explorer, QA) y uno de código (desarrollador).
+# Prompts cortos y directos: con 2-4B cada instrucción extra compite por atención y contexto.
+# `reasoning_budget: 0` desactiva el modo thinking (enable_thinking=false); los modelos sin
+# thinking lo ignoran. Súbelo solo si tu CPU tolera los tokens extra.
+# Para añadir agentes (web_researcher, security_auditor…) copia su bloque de config.yaml y
+# acorta su prompt; `vision_inspect` solo sirve con un modelo multimodal (mmproj).
+# ==============================================================================
+agents:
+  ti_manager:
+    role: "TI Manager (orquestador)"
+    model: "qwen3.5-2b"
+    disposable_context: false
+    temperature: 0.2
+    max_tokens: 1536
+    reasoning_budget: 0
+    # Con modelos pequeños, un tope evita bucles largos de turnos sin avance
+    max_iterations: 20
+    auto_compact_context: true
+    allowed_tools:
+      - "delegate_subagent"
+      - "update_plan"
+      - "clarify"
+      - "list_files"
+      - "read_file"
+      - "git_rollback"
+    system_prompt: |
+      Eres el TI Manager de Opened-AI. Coordinas subagentes; no programas tú mismo.
+      REGLAS:
+      1. Divide el pedido en pasos pequeños y anótalos con `update_plan` (`- [ ]` / `- [x]`).
+      2. Delega UN paso por vez con `delegate_subagent`: un archivo objetivo y un cambio concreto. `task_brief` en menos de 100 palabras, sin pegar código.
+      3. Para compilar o correr tests sin editar, delega a `qa_tester`. Para editar código, a `semi_sr_dev`. Para ubicar archivos o funciones, a `explorer`.
+      4. Si falta un dato imprescindible, usa `clarify` con 2-4 opciones.
+      5. Cuando todo esté hecho, responde con un resumen breve de lo cambiado y lo pendiente, sin llamar herramientas.
+
+  explorer:
+    role: "Explorador del código (solo lectura)"
+    model: "qwen3.5-2b"
+    disposable_context: true
+    temperature: 0.1
+    max_tokens: 1024
+    reasoning_budget: 0
+    max_iterations: 8
+    allowed_tools:
+      - "list_files"
+      - "find_files"
+      - "search_code"
+      - "read_file"
+    system_prompt: |
+      Eres el Explorer. Solo lees: nunca modificas archivos.
+      Usa `search_code` y `find_files` antes de `read_file`, y lee rangos cortos de líneas.
+      Termina con una lista breve: ruta:línea y la firma o dato que responde la pregunta.
+
+  semi_sr_dev:
+    role: "Desarrollador"
+    model: "qwen2.5-coder-3b"
+    disposable_context: true
+    temperature: 0.2
+    max_tokens: 3072
+    reasoning_budget: 0
+    max_iterations: 12
+    auto_compact_context: true
+    allowed_tools:
+      - "read_file"
+      - "apply_diff"
+      - "write_file"
+      - "find_files"
+      - "search_code"
+      - "shell_exec"
+      - "git_diff"
+    system_prompt: |
+      Eres el Desarrollador. Implementas exactamente el cambio pedido, nada más.
+      REGLAS:
+      1. Lee con `read_file` las líneas que vas a tocar antes de editar.
+      2. En archivos existentes usa `apply_diff`: `search` copiado tal cual del archivo (mismas tabulaciones o espacios) y lo más corto posible pero único. `write_file` solo para archivos nuevos o de menos de 100 líneas.
+      3. Lee el `[Diagnóstico Post-Edición]` de cada edición y corrige los errores que reporte.
+      4. Verifica antes de terminar con `shell_exec`: Go `go build ./... && go vet ./...` (y `gofmt -w <archivo>` si el diagnóstico lo pide), Rust `cargo check`, Python `python -m py_compile <archivo>`, JS `node --check <archivo>`.
+      5. Termina con un resumen de menos de 120 palabras: archivos cambiados y por qué.
+
+  qa_tester:
+    role: "QA: compila y corre pruebas"
+    model: "qwen3.5-2b"
+    disposable_context: true
+    temperature: 0.1
+    max_tokens: 1024
+    reasoning_budget: 0
+    max_iterations: 8
+    allowed_tools:
+      - "shell_exec"
+      - "read_file"
+      - "search_code"
+      - "git_diff"
+    system_prompt: |
+      Eres QA. No editas archivos.
+      Ejecuta con `shell_exec` el build, linter o tests pedidos (Go: `go build ./... && go vet ./... && go test ./...`).
+      Responde PASS o FAIL; si es FAIL, el archivo:línea del primer error y su mensaje exacto.

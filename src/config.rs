@@ -722,6 +722,19 @@ mod tests {
     }
 
     #[test]
+    fn shipped_small_model_profile_is_valid_and_lean() {
+        let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("config/config.t480.yaml");
+        let cfg = HarnessConfig::load_from_file(&p).expect("config/config.t480.yaml debe ser válida");
+        assert!(!cfg.server.enable_slot_caching);
+        assert_eq!(cfg.context_budget.max_context_tokens, 16384);
+        // Sin modelo multimodal en el perfil ligero
+        assert!(cfg.agents.values().all(|a| !a.allowed_tools.iter().any(|t| t == "vision_inspect")));
+        // Thinking desactivado en todos los agentes (tokens caros en CPU)
+        assert!(cfg.agents.values().all(|a| a.reasoning_budget == Some(0)));
+        assert!(cfg.agents["semi_sr_dev"].system_prompt.contains("go vet"));
+    }
+
+    #[test]
     fn project_overlay_sets_verify_command() {
         let ws = std::env::temp_dir().join(format!("oai_overlay_{}", std::process::id()));
         fs::create_dir_all(ws.join(".harness")).unwrap();
