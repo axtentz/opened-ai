@@ -7,6 +7,8 @@ CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/opened-ai"
 SERVER_HOST=""
 FORCE_CONFIG=0
 NON_INTERACTIVE=0
+FROM_SOURCE=0
+RELEASE_REPO="axtentz/opened-ai"
 
 usage() {
   cat <<'EOF'
@@ -17,6 +19,7 @@ Opciones:
   --bin-dir <RUTA>         Carpeta donde instalar el binario oai (default: ~/.local/bin)
   --config-dir <RUTA>      Carpeta de configuración y skills (default: ~/.config/opened-ai)
   --force-config           Sobrescribir ~/.config/opened-ai/config.yaml si ya existe
+  --from-source            Compilar con cargo en vez de descargar el binario precompilado
   -y, --non-interactive    No pedir datos interactivos
   -h, --help               Mostrar esta ayuda
 EOF
@@ -38,6 +41,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --force-config)
       FORCE_CONFIG=1
+      shift
+      ;;
+    --from-source)
+      FROM_SOURCE=1
       shift
       ;;
     -y|--non-interactive)
@@ -73,44 +80,120 @@ normalize_server_root() {
   fi
 }
 
-echo "==> [1/4] Verificando toolchain de Rust (cargo)..."
-if ! command -v cargo >/dev/null 2>&1; then
-  if [[ -f "${HOME}/.cargo/env" ]]; then
-    # shellcheck disable=SC1091
-    source "${HOME}/.cargo/env"
-  fi
-fi
+# Target del binario precompilado (ver .github/workflows/release.yml)
+detect_target() {
+  local os arch
+  os="$(uname -s)"
+  arch="$(uname -m)"
+  case "$os" in
+    Linux)
+      case "$arch" in
+        x86_64|amd64) echo "x86_64-unknown-linux-musl" ;;
+        aarch64|arm64) echo "aarch64-unknown-linux-musl" ;;
+      esac
+      ;;
+    Darwin)
+      case "$arch" in
+        arm64) echo "aarch64-apple-darwin" ;;
+        x86_64) echo "x86_64-apple-darwin" ;;
+      esac
+      ;;
+  esac
+}
 
-if ! command -v cargo >/dev/null 2>&1; then
-  echo "No se encontró 'cargo'. Puedes instalar Rust con:"
-  echo "  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh"
-  if [[ "$NON_INTERACTIVE" -eq 0 ]]; then
-    read -r -p "¿Quieres instalar Rustup automáticamente ahora? [s/N]: " ans
-    if [[ "$ans" =~ ^[sSyY]$ ]]; then
-      curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+sha256_of() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1" | awk '{print $1}'
+  fi
+}
+
+# Descarga el binario del release v<version de Cargo.toml>. Devuelve 1 si no hay release para
+# esta plataforma (el instalador cae entonces a cargo build).
+download_prebuilt() {
+  local version target asset base tmp expected actual
+  version="$(sed -n 's/^version *= *"\(.*\)"/\1/p' "${REPO_DIR}/Cargo.toml" | head -n 1 | tr -d "\r")"
+  target="$(detect_target)"
+  if [[ -z "$version" || -z "$target" ]]; then
+    return 1
+  fi
+  if ! command -v curl >/dev/null 2>&1; then
+    return 1
+  fi
+  asset="oai-${target}.tar.gz"
+  base="https://github.com/${RELEASE_REPO}/releases/download/v${version}"
+  tmp="$(mktemp -d)"
+  echo "    Descargando ${base}/${asset}..."
+  if ! curl -fsSL "${base}/${asset}" -o "${tmp}/${asset}"; then
+    rm -rf "$tmp"
+    return 1
+  fi
+  if curl -fsSL "${base}/SHA256SUMS" -o "${tmp}/SHA256SUMS" 2>/dev/null; then
+    expected="$(awk -v a="$asset" '{ f = $2; sub(/^\*/, "", f) } f == a { print $1 }' "${tmp}/SHA256SUMS")"
+    actual="$(sha256_of "${tmp}/${asset}")"
+    if [[ -n "$expected" && -n "$actual" && "$expected" != "$actual" ]]; then
+      echo "Error: el SHA-256 de ${asset} no coincide con SHA256SUMS. Abortando." >&2
+      rm -rf "$tmp"
+      exit 1
+    fi
+  fi
+  mkdir -p "$BIN_DIR"
+  if ! tar -xzf "${tmp}/${asset}" -C "$tmp" || ! cp "${tmp}/oai-${target}/oai" "${BIN_DIR}/oai"; then
+    rm -rf "$tmp"
+    return 1
+  fi
+  chmod +x "${BIN_DIR}/oai"
+  rm -rf "$tmp"
+  echo "    Binario precompilado v${version} (${target}) instalado."
+}
+
+build_from_source() {
+  echo "    Verificando toolchain de Rust (cargo)..."
+  if ! command -v cargo >/dev/null 2>&1; then
+    if [[ -f "${HOME}/.cargo/env" ]]; then
       # shellcheck disable=SC1091
       source "${HOME}/.cargo/env"
+    fi
+  fi
+
+  if ! command -v cargo >/dev/null 2>&1; then
+    echo "No se encontró 'cargo'. Puedes instalar Rust con:"
+    echo "  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh"
+    if [[ "$NON_INTERACTIVE" -eq 0 ]]; then
+      read -r -p "¿Quieres instalar Rustup automáticamente ahora? [s/N]: " ans
+      if [[ "$ans" =~ ^[sSyY]$ ]]; then
+        curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+        # shellcheck disable=SC1091
+        source "${HOME}/.cargo/env"
+      else
+        exit 1
+      fi
     else
       exit 1
     fi
-  else
-    exit 1
   fi
+
+  if ! command -v cc >/dev/null 2>&1 && ! command -v gcc >/dev/null 2>&1 && ! command -v clang >/dev/null 2>&1; then
+    echo "Aviso: No se detectó compilador C (cc/gcc/clang). Si Cargo falla al compilar dependencias nativas, instala build-essential / base-devel / Xcode CLT."
+  fi
+
+  echo "    Compilando opened-ai en modo release..."
+  cargo build --release --manifest-path "${REPO_DIR}/Cargo.toml"
+  mkdir -p "$BIN_DIR"
+  cp "${REPO_DIR}/target/release/oai" "${BIN_DIR}/oai"
+  chmod +x "${BIN_DIR}/oai"
+}
+
+echo "==> [1/3] Instalando el binario oai en ${BIN_DIR}..."
+if [[ "$FROM_SOURCE" -eq 1 ]]; then
+  build_from_source
+elif ! download_prebuilt; then
+  echo "    No hay binario precompilado para esta versión o plataforma; se compila desde el código fuente."
+  build_from_source
 fi
 
-if ! command -v cc >/dev/null 2>&1 && ! command -v gcc >/dev/null 2>&1 && ! command -v clang >/dev/null 2>&1; then
-  echo "Aviso: No se detectó compilador C (cc/gcc/clang). Si Cargo falla al compilar dependencias nativas, instala build-essential / base-devel / Xcode CLT."
-fi
-
-echo "==> [2/4] Compilando opened-ai en modo release..."
-cargo build --release --manifest-path "${REPO_DIR}/Cargo.toml"
-
-echo "==> [3/4] Instalando binario en ${BIN_DIR}/oai..."
-mkdir -p "$BIN_DIR"
-cp "${REPO_DIR}/target/release/oai" "${BIN_DIR}/oai"
-chmod +x "${BIN_DIR}/oai"
-
-echo "==> [4/4] Configurando ${CONFIG_DIR} (skills + config.yaml)..."
+echo "==> [2/3] Configurando ${CONFIG_DIR} (skills + config.yaml)..."
 mkdir -p "${CONFIG_DIR}/skills"
 cp -R "${REPO_DIR}/skills/." "${CONFIG_DIR}/skills/"
 
@@ -138,7 +221,7 @@ for PROFILE_SRC in "${REPO_DIR}"/config/config.*.yaml; do
 done
 
 echo ""
-echo "Instalación completada."
+echo "==> [3/3] Instalación completada."
 case ":$PATH:" in
   *":${BIN_DIR}:"*) ;;
   *)

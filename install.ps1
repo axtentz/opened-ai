@@ -2,12 +2,14 @@ param(
     [string]$ServerHost = "",
     [switch]$ForceConfig,
     [switch]$NonInteractive,
+    [switch]$FromSource,
     [string]$BinDir = "$env:LOCALAPPDATA\Microsoft\WindowsApps",
     [string]$ConfigDir = "$env:LOCALAPPDATA\opened-ai"
 )
 
 $ErrorActionPreference = "Stop"
 $RepoDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$ReleaseRepo = "axtentz/opened-ai"
 
 function Normalize-ServerRoot([string]$Raw) {
     $clean = $Raw.Trim().TrimEnd('/')
@@ -26,32 +28,88 @@ function Normalize-ServerRoot([string]$Raw) {
     return "http://${clean}:8080"
 }
 
-Write-Host "==> [1/4] Verificando Rust / Cargo..." -ForegroundColor Cyan
-if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
-    $cargoBin = Join-Path $env:USERPROFILE ".cargo\bin"
-    if (Test-Path (Join-Path $cargoBin "cargo.exe")) {
-        $env:PATH = "$cargoBin;$env:PATH"
+$DestBin = Join-Path $BinDir "oai.exe"
+
+# Descarga oai-x86_64-pc-windows-msvc.zip del release v<version de Cargo.toml> (ver
+# .github/workflows/release.yml). Devuelve $false si no hay release; el instalador compila entonces con cargo.
+function Install-Prebuilt {
+    $ProgressPreference = "SilentlyContinue"
+    $versionLine = Select-String -Path (Join-Path $RepoDir "Cargo.toml") -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
+    if (-not $versionLine) { return $false }
+    $version = $versionLine.Matches[0].Groups[1].Value
+    $target = "x86_64-pc-windows-msvc"
+    $asset = "oai-$target.zip"
+    $base = "https://github.com/$ReleaseRepo/releases/download/v$version"
+    $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("oai-install-" + [guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+    try {
+        Write-Host "    Descargando $base/$asset..."
+        try {
+            Invoke-WebRequest -UseBasicParsing -Uri "$base/$asset" -OutFile (Join-Path $tmp $asset)
+        } catch {
+            return $false
+        }
+        $sums = Join-Path $tmp "SHA256SUMS"
+        try {
+            Invoke-WebRequest -UseBasicParsing -Uri "$base/SHA256SUMS" -OutFile $sums
+        } catch {
+            $sums = $null   # sin SHA256SUMS publicado: se continúa sin verificación
+        }
+        if ($sums) {
+            $expected = $null
+            foreach ($line in Get-Content $sums) {
+                $parts = $line.Trim() -split "\s+", 2
+                if ($parts.Count -eq 2 -and $parts[1].TrimStart("*") -eq $asset) { $expected = $parts[0] }
+            }
+            if ($expected) {
+                $actual = (Get-FileHash -Algorithm SHA256 (Join-Path $tmp $asset)).Hash
+                if ($actual -ne $expected) {
+                    throw "El SHA-256 de $asset no coincide con SHA256SUMS. Abortando."
+                }
+            }
+        }
+        Expand-Archive -Force -Path (Join-Path $tmp $asset) -DestinationPath $tmp
+        New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
+        Copy-Item -Force (Join-Path $tmp "oai-$target\oai.exe") $DestBin
+        Write-Host "    Binario precompilado v$version ($target) instalado." -ForegroundColor Green
+        return $true
+    } finally {
+        Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $tmp
     }
 }
 
-if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
-    Write-Host "No se encontró 'cargo'. Instala Rust desde https://rustup.rs o con: winget install Rustlang.Rustup" -ForegroundColor Yellow
-    exit 1
+function Install-FromSource {
+    Write-Host "    Verificando Rust / Cargo..."
+    if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
+        $cargoBin = Join-Path $env:USERPROFILE ".cargo\bin"
+        if (Test-Path (Join-Path $cargoBin "cargo.exe")) {
+            $env:PATH = "$cargoBin;$env:PATH"
+        }
+    }
+
+    if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
+        Write-Host "No se encontró 'cargo'. Instala Rust desde https://rustup.rs o con: winget install Rustlang.Rustup" -ForegroundColor Yellow
+        exit 1
+    }
+
+    Write-Host "    Compilando opened-ai en modo release..."
+    cargo build --release --manifest-path (Join-Path $RepoDir "Cargo.toml")
+    if ($LASTEXITCODE -ne 0) {
+        throw "Falló 'cargo build --release'."
+    }
+    New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
+    Copy-Item -Force (Join-Path $RepoDir "target\release\oai.exe") $DestBin
 }
 
-Write-Host "==> [2/4] Compilando opened-ai en modo release..." -ForegroundColor Cyan
-cargo build --release --manifest-path (Join-Path $RepoDir "Cargo.toml")
-if ($LASTEXITCODE -ne 0) {
-    throw "Falló 'cargo build --release'."
+Write-Host "==> [1/3] Instalando oai.exe en $BinDir..." -ForegroundColor Cyan
+if ($FromSource) {
+    Install-FromSource
+} elseif (-not (Install-Prebuilt)) {
+    Write-Host "    No hay binario precompilado para esta versión; se compila desde el código fuente." -ForegroundColor Yellow
+    Install-FromSource
 }
 
-Write-Host "==> [3/4] Instalando binario oai.exe en $BinDir..." -ForegroundColor Cyan
-New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
-$ReleaseBin = Join-Path $RepoDir "target\release\oai.exe"
-$DestBin = Join-Path $BinDir "oai.exe"
-Copy-Item -Force $ReleaseBin $DestBin
-
-Write-Host "==> [4/4] Configurando $ConfigDir (skills + config.yaml)..." -ForegroundColor Cyan
+Write-Host "==> [2/3] Configurando $ConfigDir (skills + config.yaml)..." -ForegroundColor Cyan
 $DestSkills = Join-Path $ConfigDir "skills"
 New-Item -ItemType Directory -Force -Path $DestSkills | Out-Null
 Copy-Item -Recurse -Force (Join-Path $RepoDir "skills\*") $DestSkills
@@ -83,7 +141,7 @@ Get-ChildItem -Path (Join-Path $RepoDir "config") -Filter "config.*.yaml" | ForE
 }
 
 Write-Host ""
-Write-Host "Instalación completada." -ForegroundColor Green
+Write-Host "==> [3/3] Instalación completada." -ForegroundColor Green
 & $DestBin agents
 Write-Host ""
 Write-Host "Comprobando conexión al servidor LLM..." -ForegroundColor Cyan

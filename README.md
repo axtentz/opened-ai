@@ -53,6 +53,8 @@ cd opened-ai
 .\install.ps1 -ServerHost <SERVER_HOST_OR_IP>
 ```
 
+Los instaladores descargan el binario precompilado de la [release](https://github.com/axtentz/opened-ai/releases) que corresponde a la versión del repo y verifican su SHA-256, así que **no hace falta tener Rust**. Hay binarios para Linux x86_64/arm64 (estáticos, musl), Windows x64 y macOS Intel/Apple Silicon. Si no hay binario para tu plataforma, compilan con `cargo`. Para forzar la compilación usa `--from-source` (o `-FromSource` en PowerShell). Después instalan las skills y los perfiles de `config/`.
+
 ### Desde fuente
 ```bash
 cargo build --release   # target/release/oai(.exe)
@@ -383,6 +385,8 @@ cargo test                                   # unitarios + e2e con un servidor L
 cargo clippy --all-targets -- -D warnings
 bash scripts/smoke_protocols.sh target/debug/oai   # handshake MCP/ACP y defensas del proxy
 ```
+
+**Publicar una versión.** Sube `version` en `Cargo.toml`, haz commit y empuja un tag con el mismo número (`git tag v0.2.0 && git push origin v0.2.0`). El workflow [`release.yml`](.github/workflows/release.yml) compila los binarios y publica la release con `SHA256SUMS`. Los instaladores buscan la release `v<version de Cargo.toml>`.
 
 ```text
 src/
