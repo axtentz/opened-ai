@@ -1,5 +1,8 @@
-Coloca aquí tus capturas de la sesión TUI (`oai chat`) para que aparezcan automáticamente en el `README.md` de GitHub:
+Imágenes del `README.md`:
 
-- `tui-orchestrator.png`: Vista general del TUI (`oai chat`) mostrando el HUD superior, el plan activo (`.harness/PLAN.md`) y la respuesta del `TI Manager`.
-- `tui-subagent-delegation.png`: Vista de la capa de orquestación delegando a un subagente local (`@semi_sr_dev`, `@code_explorer` o `@qa_tester`) con sus iteraciones agrupadas y el reporte compacto final.
+- `showcase-landing-desktop.png` y `showcase-landing-mobile.png`: capturas de [`index.html`](../../index.html), la landing que generaron los agentes de `oai` con Qwen3.5-4B en CPU (ver "Caso real" en el README). Tomadas con Edge headless y emulación de dispositivo por CDP (escritorio 1440 px, página completa; móvil 375 px a 2x).
 
+Capturas pendientes de la TUI (`oai chat`), si quieres añadirlas:
+
+- `tui-orchestrator.png`: HUD superior, plan activo (`.harness/PLAN.md`) y respuesta del `TI Manager`.
+- `tui-subagent-delegation.png`: delegación a un subagente con sus iteraciones agrupadas y el reporte compacto final.

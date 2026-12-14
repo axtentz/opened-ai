@@ -1,5 +1,8 @@
 # ⚡ Opened-AI (`oai`): harness agéntico para LLMs locales
 
+[![CI](https://github.com/axtentz/opened-ai/actions/workflows/ci.yml/badge.svg)](https://github.com/axtentz/opened-ai/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
 **Opened-AI** (`oai`) es un harness agéntico escrito en **Rust** (un binario de ~10 MB) para trabajar con **LLMs locales**: modelos MoE y densos cuantizados servidos con `ik_llama.cpp` / `llama.cpp` + `llama-swap`, o cualquier endpoint compatible con OpenAI. Está pensado para ventanas de contexto acotadas, de **16K a 64K tokens**.
 
 Los harnesses pensados para APIs en la nube asumen ventanas de 128K–200K tokens. Opened-AI sigue otra arquitectura: **subagentes secuenciales con contexto desechable**.
@@ -7,6 +10,30 @@ Los harnesses pensados para APIs en la nube asumen ventanas de 128K–200K token
 - Los **subagentes especializados** exploran, editan, prueban, investigan en la web e inspeccionan interfaces visualmente. Cada uno trabaja en una ventana **efímera** y devuelve un reporte compacto con estado verificable, cambios Git y un checkpoint para deshacer.
 
 Se integra en tu entorno de cinco formas: **TUI**, **MCP**, **ACP**, **proxy OpenAI** y **CLI one-shot**.
+
+---
+
+## Caso real: una landing hecha por un modelo de 4B, solo con CPU
+
+El [`index.html`](index.html) de este repo lo construyeron los agentes de `oai` sin ayuda, con **Qwen3.5-4B** en un portátil **sin GPU** y **16K de contexto**. Se publica tal como lo dejó el modelo, sin retoques.
+
+<p align="center">
+  <img src="docs/images/showcase-landing-desktop.png" alt="Landing generada por Qwen3.5-4B (escritorio)" width="66%">
+  &nbsp;
+  <img src="docs/images/showcase-landing-mobile.png" alt="Landing generada por Qwen3.5-4B (móvil)" width="25%">
+</p>
+
+> *"Hey TI manager por favor requiero que leas el README.md de este proyecto y con ayuda de tus subagentes generes una pagina web de una sola pestaña, pero divisiones en boxes, cartas y responsive sobre las bondades de este proyecto"*: el prompt completo, sin más intervención humana.
+
+| | |
+| :--- | :--- |
+| **Equipo** | Intel i7-13700H, 16 GB DDR5 en un solo canal (~25 GB/s), sin GPU |
+| **Backend** | llama.cpp en CPU, Qwen3.5-4B Q4_K_M para todos los agentes, contexto de 16K |
+| **Flujo** | TI Manager → `explorer` (lee el README) → `software_architect` (diseña) → `semi_sr_dev` (escribe `index.html`) → `frontend_inspector` (revisa escritorio, tablet y móvil) |
+| **Coste** | 36 llamadas al modelo, prompt máximo de 12.968 tokens, ~21.500 tokens generados, ~80 min a 7–10 t/s |
+| **Guardas que actuaron** | 3 compactaciones de contexto, 1 bloqueo del loop guard, 3 reintentos de `write_file` truncado. El arquitecto agotó sus pasos y su síntesis bastó para que el dev continuara |
+
+Lo que no quedó perfecto: el pie dice "© 2024" y el enlace "Docs" no lleva a ninguna sección. Las capturas de arriba se tomaron con Edge y emulación de dispositivo. Las del propio `frontend_inspector` salen recortadas en móvil porque Chrome/Edge headless no baja de unos 500 px de ancho con `--window-size`.
 
 ---
 
@@ -42,6 +69,15 @@ oai status              # config cargada, permisos, coste del prompt del TI Mana
 | Hilos monolíticos acumulativos | Salidas de consola, archivos y `<think>` saturan el contexto | Contexto desechable por subtarea; el manager solo recibe el reporte |
 | Ejecución paralela en un solo nodo | Multiplica KV Cache y VRAM | Ejecución secuencial con `save/restore` de slots (`/slots`) |
 | Contexto que desborda `n_ctx` | El servidor responde 400 y la misión muere | Presupuesto **antes** de cada llamada (recorte de salidas antiguas + compactación) y reintento tras desborde |
+
+### Equipos probados
+
+| Equipo | Backend | Modelos | Contexto | Generación |
+| :--- | :--- | :--- | :--- | :--- |
+| **Homelab**: RTX 3060 Ti 8 GB + 32 GB DDR4 | ik_llama.cpp + llama-swap, expertos MoE en CPU (`-ot`), KV `q8_0`/`q4_0` | MoE 35B-A3B (Qwen3.6, Qwen3.8) en IQ3_M, Gemma 4 26B-A4B | **65K** | **20–30 t/s** |
+| **Portátil sin GPU**: i7-13700H, 16 GB DDR5 (un canal) | llama.cpp CPU | Qwen3.5-4B Q4_K_M | 16K | 7–10 t/s (~50 t/s de prompt) |
+
+**Pendiente:** probar Qwen4-35B-A3B en el homelab (llama.cpp ≥ b12969 o la arquitectura `qwen4exp` de ik_llama.cpp). Según los primeros reportes responde más rápido que Qwen3.6.
 
 ---
 
@@ -96,13 +132,6 @@ sequenceDiagram
     Harness->>Swap: POST .../slots/0?action=restore
     Harness-->>Mgr: reporte (~200 tk)
 ```
-
-### 2.2. Capturas de la TUI (`oai chat`)
-
-> Guarda tus PNG en [`docs/images/`](docs/images/README.md) con estos nombres:
-
-![Opened-AI TUI Orchestrator](docs/images/tui-orchestrator.png)
-![Opened-AI Subagent Delegation](docs/images/tui-subagent-delegation.png)
 
 ---
 
@@ -372,3 +401,9 @@ src/
 ├── interfaces/          # chat_tui, tui_hud, mcp_server, acp_server, openai_proxy
 └── tools/               # despachador, fsutil, proc, diagnostics, bg_process, web_rag, vision_cdp
 ```
+
+---
+
+## Licencia
+
+[MIT](LICENSE) © 2026 axtentz
