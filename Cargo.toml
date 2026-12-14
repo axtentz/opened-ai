@@ -4,6 +4,8 @@ version = "0.2.0"
 edition = "2021"
 authors = ["Axel Homelab"]
 description = "Opened-AI: Ultra-lightweight Rust Agentic Harness for Local MoE LLMs (ik_llama.cpp + llama-swap) with Full Agent Control"
+license = "MIT"
+repository = "https://github.com/axtentz/opened-ai"
 
 [[bin]]
 name = "oai"
