@@ -129,6 +129,56 @@ pub struct LlmResponse {
     pub elapsed_ms: u128,
     /// `stop`, `tool_calls`, `length`… (`length` = respuesta truncada por `max_tokens`).
     pub finish_reason: String,
+    /// Tiempos de prefill/caché/generación de llama-server (vacío en otros backends).
+    pub timings: ServerTimings,
+}
+
+/// Bloque `timings` de llama-server. Ollama y LM Studio no lo envían: todo queda en `None`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct ServerTimings {
+    /// Tokens del prompt evaluados en esta llamada (los que la caché KV no cubría).
+    pub prompt_n: Option<usize>,
+    pub prompt_ms: Option<f64>,
+    /// Tokens del prompt reutilizados desde la caché KV (0 = reprocesado completo).
+    pub cache_n: Option<usize>,
+    pub predicted_n: Option<usize>,
+    pub predicted_ms: Option<f64>,
+}
+
+impl ServerTimings {
+    pub fn from_value(t: &Value) -> Option<Self> {
+        if !t.is_object() {
+            return None;
+        }
+        let n = |k: &str| t[k].as_u64().map(|v| v as usize);
+        let ms = |k: &str| t[k].as_f64().filter(|v| v.is_finite() && *v >= 0.0);
+        let parsed = Self {
+            prompt_n: n("prompt_n"),
+            prompt_ms: ms("prompt_ms"),
+            cache_n: n("cache_n"),
+            predicted_n: n("predicted_n"),
+            predicted_ms: ms("predicted_ms"),
+        };
+        (parsed != Self::default()).then_some(parsed)
+    }
+
+    /// Sobrescribe con los campos presentes en `newer` (el último chunk del stream manda).
+    pub fn merge(&mut self, newer: Self) {
+        self.prompt_n = newer.prompt_n.or(self.prompt_n);
+        self.prompt_ms = newer.prompt_ms.or(self.prompt_ms);
+        self.cache_n = newer.cache_n.or(self.cache_n);
+        self.predicted_n = newer.predicted_n.or(self.predicted_n);
+        self.predicted_ms = newer.predicted_ms.or(self.predicted_ms);
+    }
+
+    /// Velocidad de prefill (tokens/s) de los tokens realmente evaluados.
+    #[allow(dead_code)] // la consume `oai bench` (etapa de velocidad)
+    pub fn prompt_per_second(&self) -> Option<f64> {
+        match (self.prompt_n, self.prompt_ms) {
+            (Some(n), Some(ms)) if n > 0 && ms > 0.0 => Some(n as f64 * 1000.0 / ms),
+            _ => None,
+        }
+    }
 }
 
 pub struct LlamaClient {
@@ -383,6 +433,7 @@ impl LlamaClient {
             tokens_per_sec,
             elapsed_ms,
             finish_reason: acc.finish_reason,
+            timings: acc.timings,
         })
     }
 
@@ -434,6 +485,7 @@ impl LlamaClient {
             tokens_per_sec,
             elapsed_ms,
             finish_reason,
+            timings: ServerTimings::from_value(&data["timings"]).unwrap_or_default(),
         })
     }
 
@@ -674,6 +726,7 @@ struct StreamAcc {
     tokens_per_sec: f64,
     finish_reason: String,
     streamed_chunks: usize,
+    timings: ServerTimings,
 }
 
 impl StreamAcc {
@@ -699,6 +752,9 @@ impl StreamAcc {
             if tps > 0.0 {
                 self.tokens_per_sec = tps;
             }
+        }
+        if let Some(t) = val.get("timings").and_then(ServerTimings::from_value) {
+            self.timings.merge(t);
         }
         if let Some(fr) = val["choices"][0]["finish_reason"].as_str() {
             if !fr.is_empty() {
@@ -975,6 +1031,29 @@ mod tests {
         ));
         assert!(looks_like_context_overflow("prompt is too long: n_ctx 32768"));
         assert!(!looks_like_context_overflow("model not found"));
+    }
+
+    #[test]
+    fn stream_accumulator_keeps_last_llama_server_timings() {
+        let mut acc = StreamAcc::default();
+        // Con `timings_per_token` cada chunk trae tiempos parciales; el último manda.
+        acc.consume_line(r#"data: {"choices":[{"delta":{"content":"a"}}],"timings":{"prompt_n":12,"prompt_ms":40.0,"cache_n":900,"predicted_n":1,"predicted_ms":5.0}}"#);
+        acc.consume_line(r#"data: {"choices":[{"delta":{"content":"b"}}],"timings":{"prompt_n":12,"prompt_ms":40.0,"cache_n":900,"predicted_n":2,"predicted_ms":11.0,"predicted_per_second":181.8}}"#);
+        assert_eq!(acc.timings.prompt_n, Some(12));
+        assert_eq!(acc.timings.cache_n, Some(900));
+        assert_eq!(acc.timings.predicted_n, Some(2));
+        assert_eq!(acc.timings.predicted_ms, Some(11.0));
+        assert_eq!(acc.timings.prompt_per_second(), Some(300.0));
+    }
+
+    #[test]
+    fn timings_absent_or_empty_in_other_backends() {
+        let mut acc = StreamAcc::default();
+        acc.consume_line(r#"data: {"choices":[{"delta":{"content":"hola"}}]}"#);
+        acc.consume_line(r#"data: {"choices":[],"timings":{}}"#);
+        assert_eq!(acc.timings, ServerTimings::default());
+        assert_eq!(ServerTimings::from_value(&serde_json::json!(null)), None);
+        assert_eq!(acc.timings.prompt_per_second(), None);
     }
 
     #[test]

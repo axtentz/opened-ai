@@ -16,7 +16,22 @@ pub enum AgentEvent {
     Thinking { agent: String, text: String },
     ToolStart { id: String, agent: String, tool: String, title: String, kind: &'static str, path: Option<String> },
     ToolEnd { id: String, agent: String, tool: String, ok: bool, ms: u128, preview: String },
-    LlmCall { agent: String, model: String, prompt_tokens: usize, completion_tokens: usize, tps: f64, ms: u128, finish_reason: String },
+    LlmCall {
+        agent: String,
+        model: String,
+        prompt_tokens: usize,
+        completion_tokens: usize,
+        tps: f64,
+        ms: u128,
+        finish_reason: String,
+        /// Prefill y caché KV según llama-server (ausentes en otros backends).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        prompt_n: Option<usize>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        prompt_ms: Option<f64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cache_n: Option<usize>,
+    },
     Plan { entries: Vec<(String, bool)> },
     Notice { text: String, warn: bool },
     SubagentDone { agent: String, status: String, steps: usize },

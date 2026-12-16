@@ -172,6 +172,9 @@ impl<'a> AgentRunner<'a> {
                         tps: r.tokens_per_sec,
                         ms: r.elapsed_ms,
                         finish_reason: r.finish_reason.clone(),
+                        prompt_n: r.timings.prompt_n,
+                        prompt_ms: r.timings.prompt_ms,
+                        cache_n: r.timings.cache_n,
                     });
                     if !r.reasoning.trim().is_empty() {
                         events::emit(AgentEvent::Thinking {
