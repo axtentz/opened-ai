@@ -1,6 +1,7 @@
 // `x % n == 0` se mantiene por compatibilidad con toolchains < 1.87 (sin `is_multiple_of`).
 #![allow(clippy::manual_is_multiple_of)]
 
+mod bench;
 mod config;
 mod core;
 mod interfaces;
@@ -112,6 +113,8 @@ enum Commands {
     AgentSpec {
         agent_name: String,
     },
+    /// Mide los modelos que sirve tu servidor (carga, prefill, caché, generación) y dice cuáles son viables aquí
+    Bench(bench::BenchArgs),
     /// TUI interactiva
     Chat,
     /// Servidor MCP sobre stdio (Claude Desktop, Cursor, Antigravity, VS Code…)
@@ -339,6 +342,7 @@ async fn main() -> Result<()> {
             let spec = core::agent_spec::agent_spec(&config, &workspace, &agent_name)?;
             println!("{}", serde_json::to_string_pretty(&spec)?);
         }
+        Commands::Bench(args) => bench::run_bench(&config, &workspace, &args).await?,
         Commands::Chat => run_interactive_chat(&config, &workspace).await?,
         Commands::Mcp => run_mcp_stdio_server(&config, &workspace).await?,
         Commands::Acp => run_acp_stdio_server(&config, &workspace).await?,

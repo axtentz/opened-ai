@@ -24,6 +24,7 @@ base64 = "0.22"
 walkdir = "2.5"
 ignore = "0.4"
 crossterm = "0.28"
+sysinfo = { version = "0.40.5", default-features = false, features = ["system", "gpu"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
