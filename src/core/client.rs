@@ -131,6 +131,8 @@ pub struct LlmResponse {
     pub finish_reason: String,
     /// Tiempos de prefill/caché/generación de llama-server (vacío en otros backends).
     pub timings: ServerTimings,
+    /// Milisegundos hasta el primer token del stream (`None` si la respuesta no fue streaming).
+    pub first_token_ms: Option<u128>,
 }
 
 /// Bloque `timings` de llama-server. Ollama y LM Studio no lo envían: todo queda en `None`.
@@ -355,6 +357,7 @@ impl LlamaClient {
         let mut line_buf: Vec<u8> = Vec::new();
         let mut last_ping = Instant::now();
         let mut got_first = false;
+        let mut first_token_ms: Option<u128> = None;
 
         loop {
             let wait = if got_first { idle_timeout } else { first_timeout };
@@ -376,6 +379,9 @@ impl LlamaClient {
                 let raw_line: Vec<u8> = line_buf.drain(..=pos).collect();
                 let line = String::from_utf8_lossy(&raw_line).trim().to_string();
                 acc.consume_line(&line);
+                if first_token_ms.is_none() && (acc.streamed_chunks > 0 || !acc.tool_acc.is_empty()) {
+                    first_token_ms = Some(t0.elapsed().as_millis());
+                }
                 if last_ping.elapsed() >= Duration::from_millis(250) {
                     let secs = t0.elapsed().as_secs_f64().max(0.05);
                     let live_tps = if acc.tokens_per_sec > 0.0 {
@@ -434,6 +440,7 @@ impl LlamaClient {
             elapsed_ms,
             finish_reason: acc.finish_reason,
             timings: acc.timings,
+            first_token_ms,
         })
     }
 
@@ -486,6 +493,7 @@ impl LlamaClient {
             elapsed_ms,
             finish_reason,
             timings: ServerTimings::from_value(&data["timings"]).unwrap_or_default(),
+            first_token_ms: None,
         })
     }
 
@@ -612,9 +620,32 @@ impl LlamaClient {
         v
     }
 
-    fn server_root_url(&self) -> String {
+    pub fn server_root_url(&self) -> String {
         let trimmed = self.cfg.base_url.trim_end_matches('/');
         trimmed.strip_suffix("/v1").unwrap_or(trimmed).to_string()
+    }
+
+    /// GET a una ruta de la raíz del servidor (`/props`, `/api/tags`…) con la API key configurada.
+    pub async fn get_root_json(&self, path: &str, timeout: Duration) -> Result<Value> {
+        let url = format!("{}{}", self.server_root_url(), path);
+        let resp = self.authed(self.http.get(&url)).timeout(timeout).send().await?;
+        if !resp.status().is_success() {
+            anyhow::bail!("HTTP {} en {}", resp.status(), url);
+        }
+        Ok(resp.json().await?)
+    }
+
+    /// POST JSON a una ruta de la raíz del servidor (p. ej. `/models/load` del Router Mode).
+    pub async fn post_root_json(&self, path: &str, body: &Value, timeout: Duration) -> Result<Value> {
+        let url = format!("{}{}", self.server_root_url(), path);
+        let resp = self.authed(self.http.post(&url)).json(body).timeout(timeout).send().await?;
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            let short: String = text.chars().take(400).collect();
+            anyhow::bail!("HTTP {} en {}: {}", status, url, short);
+        }
+        Ok(serde_json::from_str(&text).unwrap_or(Value::Null))
     }
 
     /// Consulta `/running` en llama-swap y devuelve pares `(modelo, estado)`.
