@@ -325,7 +325,7 @@ impl HarnessConfig {
         )
     }
 
-    fn load_from_file(path: &Path) -> Result<Self> {
+    pub(crate) fn load_from_file(path: &Path) -> Result<Self> {
         let raw = fs::read_to_string(path).with_context(|| format!("No se pudo leer {:?}", path))?;
         let mut cfg: HarnessConfig = if path.extension().and_then(|e| e.to_str()) == Some("json") {
             serde_json::from_str(&raw).with_context(|| format!("Error parseando JSON en {:?}", path))?

@@ -242,11 +242,9 @@ pub async fn run_orchestrator_with_session(
     if session.messages.is_empty() {
         *session = OrchestratorSession::new(config, workspace);
     }
-    session.messages.push(ChatMessage::user(format!(
-        "Workspace activo: {}\n\nObjetivo del Usuario:\n{}",
-        workspace.display(),
-        user_goal
-    )));
+    session
+        .messages
+        .push(ChatMessage::user(crate::core::agent_spec::manager_user_message(workspace, user_goal)));
 
     let mut runner = AgentRunner::new(client, config, workspace, "ti_manager", mgr_cfg.allowed_tools.clone(), 0);
     let params = LlmParams {

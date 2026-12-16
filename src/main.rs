@@ -9,7 +9,7 @@ mod tools;
 
 use crate::config::HarnessConfig;
 use crate::core::client::{ChatMessage, LlamaClient};
-use crate::core::orchestrator::{build_manager_system_prompt, run_orchestrator};
+use crate::core::orchestrator::run_orchestrator;
 use crate::core::runtime::estimate_tokens;
 use crate::core::sandbox::{self, PermissionMode};
 use crate::core::subagent::run_disposable_subagent;
@@ -19,7 +19,6 @@ use crate::interfaces::mcp_server::run_mcp_stdio_server;
 use crate::interfaces::openai_proxy::run_openai_proxy_server;
 use crate::interfaces::tui_hud;
 use crate::skills::discover_skills;
-use crate::tools::get_tools_schema;
 use crate::tools::vision_cdp::tool_vision_inspect;
 use crate::tools::web_rag::tool_web_rag;
 use anyhow::Result;
@@ -173,14 +172,9 @@ fn resolve_trust(cli: &Cli, workspace: &Path) -> bool {
 }
 
 fn agent_prompt_tokens(config: &HarnessConfig, workspace: &Path, name: &str) -> (usize, usize) {
-    let Some(a) = config.agents.get(name) else { return (0, 0) };
-    let system = if name == "ti_manager" {
-        build_manager_system_prompt(config, workspace)
-    } else {
-        a.system_prompt.clone()
-    };
-    let sys_tk = estimate_tokens(&[ChatMessage::system(system)]);
-    let tools_json = serde_json::to_string(&get_tools_schema(&a.allowed_tools)).unwrap_or_default();
+    let Ok(spec) = core::agent_spec::agent_spec(config, workspace, name) else { return (0, 0) };
+    let sys_tk = estimate_tokens(&[ChatMessage::system(spec.system_prompt)]);
+    let tools_json = serde_json::to_string(&spec.tools).unwrap_or_default();
     (sys_tk, tools_json.len() * 10 / 32)
 }
 
@@ -342,25 +336,7 @@ async fn main() -> Result<()> {
         }
         Commands::ConfigDump => println!("{}", serde_json::to_string_pretty(&config)?),
         Commands::AgentSpec { agent_name } => {
-            let a = config
-                .agents
-                .get(&agent_name)
-                .ok_or_else(|| anyhow::anyhow!("Agente `{}` no existe", agent_name))?;
-            let system = if agent_name == "ti_manager" {
-                build_manager_system_prompt(&config, &workspace)
-            } else {
-                a.system_prompt.clone()
-            };
-            let spec = json!({
-                "agent": agent_name,
-                "model": a.model,
-                "temperature": a.temperature,
-                "max_tokens": a.max_tokens,
-                "extra_body": a.effective_extra_body(),
-                "system_prompt": system,
-                "os_hint": crate::tools::runtime_os_shell_hint(),
-                "tools": get_tools_schema(&a.allowed_tools),
-            });
+            let spec = core::agent_spec::agent_spec(&config, &workspace, &agent_name)?;
             println!("{}", serde_json::to_string_pretty(&spec)?);
         }
         Commands::Chat => run_interactive_chat(&config, &workspace).await?,

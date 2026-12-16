@@ -6,7 +6,7 @@ use crate::core::loop_guard::{extract_tolerant_tool_calls, malformed_tool_call_h
 use crate::core::runtime::{AgentRunner, LlmParams};
 use crate::interfaces::tui_hud;
 use crate::skills::match_triggered_skills;
-use crate::tools::{compact_log_output, get_tools_schema, proc, runtime_os_shell_hint};
+use crate::tools::{compact_log_output, get_tools_schema, proc};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -133,23 +133,12 @@ pub async fn run_disposable_subagent(
         }
         None => String::new(),
     };
-    let user_payload = match context_hints {
-        Some(hints) if !hints.trim().is_empty() => format!(
-            "Directorio de trabajo: {}\n{}\n{}\n\nContexto adicional proporcionado por el TI Manager:\n{}\n\nTarea Asignada:\n{}",
-            workspace.display(),
-            runtime_os_shell_hint(),
-            auto_skills_block,
-            hints,
-            task_brief
-        ),
-        _ => format!(
-            "Directorio de trabajo: {}\n{}\n{}\n\nTarea Asignada:\n{}",
-            workspace.display(),
-            runtime_os_shell_hint(),
-            auto_skills_block,
-            task_brief
-        ),
-    };
+    let user_payload = crate::core::agent_spec::subagent_user_message(
+        workspace,
+        &auto_skills_block,
+        context_hints,
+        task_brief,
+    );
     messages.push(ChatMessage::user(user_payload));
 
     let mut runner = AgentRunner::new(client, config, workspace, agent_name, agent_cfg.allowed_tools.clone(), 1);
