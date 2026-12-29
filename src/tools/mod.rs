@@ -131,7 +131,7 @@ pub fn get_tools_schema(allowed_tools: &[String]) -> Vec<Value> {
                 "type": "function",
                 "function": {
                     "name": "delegate_subagent",
-                    "description": "Invoca secuencialmente a un subagente especializado con contexto desechable.",
+                    "description": "Encarga una pieza de trabajo a un subagente. El programa le pasa la petición original y los archivos ya leídos que menciones; con `resume` sigue uno anterior sin perder lo que aprendió.",
                     "parameters": {
                         "type": "object",
                         "properties": {
@@ -146,6 +146,15 @@ pub fn get_tools_schema(allowed_tools: &[String]) -> Vec<Value> {
                             "context_hints": {
                                 "type": "string",
                                 "description": "Rutas de archivos o contexto relevante opcional"
+                            },
+                            "files": {
+                                "type": "array",
+                                "items": { "type": "string" },
+                                "description": "Archivos que debe crear o cambiar; vacío si solo lee o prueba"
+                            },
+                            "resume": {
+                                "type": "string",
+                                "description": "Id de un subagente anterior para corregir, continuar o responder su pregunta"
                             }
                         },
                         "required": ["agent_name", "task_brief"]

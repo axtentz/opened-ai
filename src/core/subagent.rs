@@ -1,4 +1,5 @@
 use crate::config::HarnessConfig;
+use crate::core::assignment::{Assignment, Record, QUESTION};
 use crate::core::autonomy;
 use crate::core::checkpoint::{create_git_checkpoint, files_altered_since, get_git_diff_summary};
 use crate::core::client::{is_user_request, sanitize_tool_calls_for_storage, ChatMessage, LlamaClient};
@@ -20,10 +21,13 @@ use std::time::{Duration, Instant};
 /// después de que todo su contexto efímero y KV Cache son destruidos.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SubagentReport {
+    /// Para retomarlo con `resume`; vacío si no se pudo guardar.
+    #[serde(default)]
+    pub id: String,
     pub subagent_name: String,
     pub role: String,
     pub model_used: String,
-    /// `COMPLETED_VERIFIED` · `COMPLETED` · `COMPLETED_NO_EDITS` · `INCOMPLETE` · `VERIFY_FAILED` · `MAX_ITERATIONS_REACHED` · `TIME_LIMIT` · `LOOP_DETECTED`
+    /// `COMPLETED_VERIFIED` · `COMPLETED` · `COMPLETED_NO_EDITS` · `INCOMPLETE` · `VERIFY_FAILED` · `MAX_ITERATIONS_REACHED` · `TIME_LIMIT` · `LOOP_DETECTED` · `NEEDS_INPUT`
     pub status: String,
     pub iterations_used: usize,
     pub ephemeral_tokens_discarded: usize,
@@ -43,7 +47,7 @@ impl SubagentReport {
 
     /// No pudo con el encargo. Leer o probar sin editar no es un fallo.
     pub fn is_failure(&self) -> bool {
-        !self.is_progress() && self.status != "COMPLETED_NO_EDITS"
+        !self.is_progress() && !matches!(self.status.as_str(), "COMPLETED_NO_EDITS" | "NEEDS_INPUT")
     }
 
     /// Bloque compacto para inyectar en el contexto del TI Manager.
@@ -54,9 +58,14 @@ impl SubagentReport {
             .as_ref()
             .map(|r| format!("Checkpoint previo (git_rollback): {}\n", r))
             .unwrap_or_default();
+        let resume = match (self.id.as_str(), self.status.as_str()) {
+            ("", _) => String::new(),
+            (id, "NEEDS_INPUT") => format!("Necesita un dato: respóndele con `resume`: \"{}\"\n", id),
+            (id, _) => format!("Para corregir o continuar, `resume`: \"{}\"\n", id),
+        };
         format!(
             "[REPORTE SUBAGENTE `{}` ({}) | Estado: {} | Pasos: {} | KV Efímero Descartado: {} tokens @ {:.1} t/s]\n\
-             {}Cambios Git:\n{}\n\
+             {}{}Cambios Git:\n{}\n\
              Entregable:\n{}",
             self.subagent_name,
             self.role,
@@ -64,6 +73,7 @@ impl SubagentReport {
             self.iterations_used,
             self.ephemeral_tokens_discarded,
             self.avg_tokens_per_sec,
+            resume,
             ckpt,
             self.git_changes,
             self.summary_deliverable
@@ -122,7 +132,8 @@ pub async fn run_disposable_subagent(
     context_hints: Option<&str>,
 ) -> Result<SubagentReport> {
     let sources = SourceGate::from_request(workspace, task_brief).with_minutes(config.context_budget.minutes(tui_hud::is_attended()));
-    run_subagent_with_sources(client, config, workspace, agent_name, task_brief, context_hints, &sources).await
+    let task = Assignment { agent: agent_name.into(), brief: task_brief.into(), hints: context_hints.map(String::from), ..Default::default() };
+    run_subagent_with_sources(client, config, workspace, &task, &sources).await
 }
 
 /// Igual, pero con las fuentes del objetivo original del usuario: lo que lea un subagente cuenta
@@ -131,11 +142,11 @@ pub async fn run_subagent_with_sources(
     client: &LlamaClient,
     config: &HarnessConfig,
     workspace: &Path,
-    agent_name: &str,
-    task_brief: &str,
-    context_hints: Option<&str>,
+    task: &Assignment,
     sources: &SourceGate,
 ) -> Result<SubagentReport> {
+    let (agent_name, task_brief, context_hints) = (task.agent.as_str(), task.brief.as_str(), task.hints.as_deref());
+    let previous = task.resume.as_ref().and_then(|id| Record::load(workspace, id).map(|r| (id.clone(), r)));
     let agent_cfg = config
         .agents
         .get(agent_name)
@@ -189,6 +200,22 @@ pub async fn run_subagent_with_sources(
     if let Some(n) = sources.request_note(task_brief, edits) {
         user_payload.push_str(&format!("\n\n{}", n));
     }
+    if let Some(n) = SourceGate::from_request(workspace, task_brief).missing_note() {
+        user_payload.push_str(&format!("\n\n{}", n));
+    }
+    if !task.files.is_empty() {
+        user_payload.push_str(&format!("\n\n[DEBES ENTREGAR]: {}", task.files.join(", ")));
+    }
+    let room = agent_cfg.context_limit(config.context_budget.max_context_tokens) / 6 * 3;
+    let (known_block, given) = match &previous {
+        Some(_) => (String::new(), Vec::new()),
+        None => task.known_files_block(workspace, &sources.seen(), room),
+    };
+    user_payload.push_str(&known_block);
+    user_payload.push_str(&format!(
+        "\n\n[AL TERMINAR]: resume en pocas líneas qué hiciste y qué nombre, ruta o formato quedó distinto de lo pedido. Si te falta un dato que no puedes averiguar, acaba con una línea `{} …` y te responderán.",
+        QUESTION
+    ));
     let mcp = McpSession::open(config, workspace, &agent_cfg.allowed_tools).await;
     if !mcp.problems.is_empty() {
         let what = mcp.problems.join("; ");
@@ -198,7 +225,21 @@ pub async fn run_subagent_with_sources(
             what
         ));
     }
-    messages.push(ChatMessage::user(user_payload));
+    if let Some((id, r)) = &previous {
+        let changed = r.changed_since(workspace, id);
+        messages.extend(r.messages.iter().skip(1).cloned());
+        let mut order = format!("Nuevo encargo del TI Manager; sigues donde lo dejaste:\n{}", task_brief);
+        if let Some(h) = context_hints {
+            order.push_str(&format!("\n{}", h));
+        }
+        if !changed.is_empty() {
+            let list: Vec<String> = changed.iter().map(|f| f.strip_prefix(workspace).unwrap_or(f).to_string_lossy().replace('\\', "/")).collect();
+            order.push_str(&format!("\n\n[CAMBIARON MIENTRAS TANTO; vuelve a leerlos antes de tocarlos]: {}", list.join(", ")));
+        }
+        messages.push(ChatMessage::user(order));
+    } else {
+        messages.push(ChatMessage::user(user_payload));
+    }
 
     let allowed: Vec<String> =
         with_companions(agent_cfg.allowed_tools.iter().filter(|t| !is_mcp_entry(t)).cloned().chain(mcp.names()).collect());
@@ -207,6 +248,14 @@ pub async fn run_subagent_with_sources(
     let mut runner = AgentRunner::new(client, config, workspace, agent_name, allowed.clone(), 1);
     runner.mcp = mcp;
     runner.sources = Some(sources);
+    for f in &given {
+        sources.note_tool("read_file", &serde_json::json!({ "path": f.to_string_lossy() }).to_string());
+    }
+    runner.known_files.extend(given);
+    if let Some((id, r)) = &previous {
+        let changed = r.changed_since(workspace, id);
+        runner.known_files.extend(r.known.iter().filter(|f| !changed.contains(f)).cloned());
+    }
     // A un modelo capaz no se le corta el trabajo a medias: más respuesta y menos frenos
     let context = runner.effective_context(&agent_cfg.model).await;
     runner.direct = autonomy::is_direct(client, config, &agent_cfg.model, context).await;
@@ -222,7 +271,7 @@ pub async fn run_subagent_with_sources(
 
     // Solo a quien tiene `apply_diff` se le exige editar: un arquitecto o investigador con
     // `write_file` cumple igual entregando su análisis
-    let edits_expected = has_tool("apply_diff") && !brief_forbids_edits(task_brief);
+    let edits_expected = !task.files.is_empty() || (has_tool("apply_diff") && !brief_forbids_edits(task_brief));
     // La verificación depende de lo que se editó, no de cómo esté redactado el encargo
     // («corrige X; no modifiques los tests» también se verifica)
     let verify_cmd = if has_tool("write_file") || has_tool("apply_diff") {
@@ -241,6 +290,7 @@ pub async fn run_subagent_with_sources(
     let mut continuations = 0usize;
     let mut malformed_retries = 0usize;
     let mut empty_retries = 0usize;
+    let mut asked_for_files = false;
     let mut partial_answer = String::new();
     let mut api_hallucination: Option<(&'static EcosystemApiRule, usize)> = None;
     let mut last_content = String::new();
@@ -309,13 +359,31 @@ pub async fn run_subagent_with_sources(
                 answer = build_fallback_progress_digest(&messages, step, &last_content);
             }
 
+            let asks = answer.lines().rev().find(|l| !l.trim().is_empty()).is_some_and(|l| l.trim().trim_start_matches(['*', '`', ' ']).starts_with(QUESTION));
+            if asks && !incomplete {
+                status = "NEEDS_INPUT".into();
+                final_deliverable = answer;
+                break;
+            }
+            // Lo encargado se comprueba en disco, no en el resumen
+            let absent = task.undelivered(workspace);
+            if !absent.is_empty() && !asked_for_files && step < max_steps {
+                asked_for_files = true;
+                messages.push(ChatMessage::assistant(&answer));
+                messages.push(ChatMessage::user(format!(
+                    "[ENTREGA INCOMPLETA]: no existe {}. Créalo o, si quedó con otro nombre o no hace falta, dilo en tu resumen.",
+                    absent.join(", ")
+                )));
+                continue;
+            }
+
             // Compuerta de verificación: el harness decide, no el modelo
             if let Some(cmd) = verify_cmd.as_deref().filter(|_| edits_made > 0) {
                 verify_attempts += 1;
                 tui_hud::push_action(1, "Verify", cmd, &format!("intento {}", verify_attempts));
                 let (ok, out) = run_verify(workspace, config, cmd).await;
                 if ok {
-                    status = if incomplete { "INCOMPLETE" } else { "COMPLETED_VERIFIED" }.into();
+                    status = if incomplete || !absent.is_empty() { "INCOMPLETE" } else { "COMPLETED_VERIFIED" }.into();
                     final_deliverable = format!("{}\n[Verificación `{}`: OK]", answer, cmd);
                     break;
                 }
@@ -333,7 +401,7 @@ pub async fn run_subagent_with_sources(
                 break;
             }
 
-            status = if incomplete {
+            status = if incomplete || !absent.is_empty() {
                 "INCOMPLETE".into()
             } else if edits_expected && edits_made == 0 {
                 "COMPLETED_NO_EDITS".into()
@@ -341,6 +409,9 @@ pub async fn run_subagent_with_sources(
                 "COMPLETED".into()
             };
             final_deliverable = answer;
+            if !absent.is_empty() {
+                final_deliverable.push_str(&format!("\n[SIN ENTREGAR]: no existe {}.", absent.join(", ")));
+            }
             break;
         }
 
@@ -475,6 +546,14 @@ pub async fn run_subagent_with_sources(
         ),
     );
 
+    // La conversación queda en disco: no ocupa el contexto de nadie y permite retomar el trabajo
+    let mut id = previous.map_or_else(|| Record::next_id(workspace, agent_name), |(id, _)| id);
+    messages.push(ChatMessage::assistant(&final_deliverable));
+    let known = runner.known_files.iter().cloned().collect();
+    if !(Record { agent: agent_name.into(), status: status.clone(), messages, known }).save(workspace, &id) {
+        id.clear();
+    }
+
     // Un informe recortado obliga a releer: el límite crece con el contexto de quien lo recibe
     let global = config.context_budget.max_context_tokens;
     let room = config.agents.get("ti_manager").map_or(global, |m| m.context_limit(global)) / 10;
@@ -484,10 +563,9 @@ pub async fn run_subagent_with_sources(
     };
     if final_deliverable.chars().count() > max_report_chars {
         let truncated: String = final_deliverable.chars().take(max_report_chars).collect();
-        final_deliverable = format!(
-            "{}...\n[Resumen truncado a {} chars para proteger la KV Cache del TI Manager]",
-            truncated, max_report_chars
-        );
+        let rest = Record::save_report(workspace, &id, &final_deliverable)
+            .map_or_else(|| format!("Resumen truncado a {} chars", max_report_chars), |p| format!("Informe recortado; completo en `{}`", p));
+        final_deliverable = format!("{}...\n[{}]", truncated, rest);
     }
 
     if let Some(w) = sources.unread_warning().filter(|_| edits_made > 0) {
@@ -523,6 +601,7 @@ pub async fn run_subagent_with_sources(
     });
 
     Ok(SubagentReport {
+        id,
         subagent_name: agent_name.to_string(),
         role: agent_cfg.role.clone(),
         model_used: agent_cfg.model.clone(),

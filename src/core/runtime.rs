@@ -91,7 +91,7 @@ pub struct AgentRunner<'a> {
     /// Modelo capaz: trabaja por su cuenta, sin los frenos pensados para modelos pequeños.
     pub direct: bool,
     /// Archivos cuyo contenido conoce este agente, y veces que se le frenó sobrescribir uno ajeno.
-    known_files: HashSet<PathBuf>,
+    pub known_files: HashSet<PathBuf>,
     /// Herramientas de servidores MCP abiertos para este agente (se cierran con él).
     pub mcp: McpSession,
     blind_blocks: HashMap<PathBuf, usize>,
@@ -351,6 +351,9 @@ impl<'a> AgentRunner<'a> {
             let file = tool_file(self.workspace, &tc.function.arguments);
             if let (Some(s), Some(f), true) = (self.sources, &file, is_edit_tool(name)) {
                 s.note_page(f);
+            }
+            if let (Some(s), Some(f)) = (self.sources, &file) {
+                s.note_seen(f);
             }
             self.known_files.extend(file);
         }

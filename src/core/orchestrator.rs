@@ -1,4 +1,5 @@
 use crate::config::HarnessConfig;
+use crate::core::assignment::Assignment;
 use crate::core::autonomy;
 use crate::core::checkpoint::create_git_checkpoint;
 use crate::core::client::{sanitize_tool_calls_for_storage, ChatMessage, LlamaClient, SlotOutcome};
@@ -257,7 +258,7 @@ struct Findings {
 }
 
 impl Findings {
-    fn for_model(&self, direct: bool) -> String {
+    fn for_model(&self, direct: bool, last_editor: &str) -> String {
         let mut t = String::from("[COMPROBACIÓN AUTOMÁTICA]: el programa probó el resultado y encontró esto:\n");
         for b in &self.broken {
             t.push_str(&format!("- FALLO: {}\n", b));
@@ -270,6 +271,9 @@ impl Findings {
         } else {
             "Delega SOLO la corrección de esos puntos, citándolos tal cual, a un agente que edite, y luego entrega el informe final. Se volverá a comprobar."
         });
+        if !last_editor.is_empty() {
+            t.push_str(&format!(" Quien lo escribió conserva su trabajo: usa `resume`: \"{}\".", last_editor));
+        }
         t
     }
 
@@ -455,6 +459,7 @@ pub async fn run_orchestrator_with_session(
     let mut partial_answer = String::new();
     let mut work_written = false;
     let mut reviews = 0usize;
+    let mut last_editor = String::new();
     // Por qué se cierra antes de que el modelo dé el trabajo por terminado
     let mut closing: Option<Stop> = None;
     let mut edits_made = 0usize;
@@ -546,7 +551,7 @@ pub async fn run_orchestrator_with_session(
                     partial_answer.clear();
                     tui_hud::push_notice(0, true, &format!("🔎 Comprobación automática: {} fallos por corregir.", found.broken.len() + found.doubtful.len()));
                     session.messages.push(ChatMessage::assistant_turn(&resp, None));
-                    session.messages.push(ChatMessage::user(found.for_model(direct)));
+                    session.messages.push(ChatMessage::user(found.for_model(direct, &last_editor)));
                     continue;
                 }
                 final_text = format!("{}{}", final_text.trim(), found.for_user());
@@ -610,26 +615,12 @@ pub async fn run_orchestrator_with_session(
                     session.messages.push(ChatMessage::tool_result(&tc.id, tool_name, msg));
                     continue;
                 }
-                let target_agent = args["agent_name"]
-                    .as_str()
-                    .or_else(|| args["subagent"].as_str())
-                    .unwrap_or("")
-                    .trim()
-                    .to_string();
-                let task_brief = ["task_brief", "task", "prompt", "instructions", "description"]
-                    .iter()
-                    .find_map(|k| args[*k].as_str())
-                    .unwrap_or("")
-                    .to_string();
-                if target_agent.is_empty() || task_brief.trim().is_empty() {
-                    session.messages.push(ChatMessage::tool_result(
-                        &tc.id,
-                        tool_name,
-                        "[ERROR delegate_subagent]: falta `agent_name` o `task_brief` no vacío. Indica en <150 palabras el archivo objetivo y los cambios exactos.",
-                    ));
+                let mut task = Assignment::from_args(&args);
+                if let Err(msg) = task.check(config, workspace) {
+                    session.messages.push(ChatMessage::tool_result(&tc.id, tool_name, msg));
                     continue;
                 }
-                let context_hints = args["context_hints"].as_str().map(|s| s.to_string());
+                let target_agent = task.agent.clone();
 
                 tui_hud::set_activity(format!("💾 Guardando slot KV ({})…", mgr_cfg.model));
                 // Si no se guardó (modelo no listo, caché desactivada) no se restaura: un .bin viejo
@@ -644,22 +635,13 @@ pub async fn run_orchestrator_with_session(
                     id: tc.id.clone(),
                     agent: "ti_manager".into(),
                     tool: tool_name.into(),
-                    title: format!("@{}: {}", target_agent, task_brief.chars().take(80).collect::<String>()),
+                    title: format!("@{}: {}", target_agent, task.brief.chars().take(80).collect::<String>()),
                     kind: "think",
                     path: None,
                 });
                 let t_del = Instant::now();
 
-                let outcome = run_subagent_with_sources(
-                    client,
-                    config,
-                    workspace,
-                    &target_agent,
-                    &task_brief,
-                    context_hints.as_deref(),
-                    &sources,
-                )
-                .await;
+                let outcome = run_subagent_with_sources(client, config, workspace, &task, &sources).await;
 
                 if slot_saved {
                     tui_hud::set_activity(format!("♻️ Restaurando slot KV ({})…", mgr_cfg.model));
@@ -681,6 +663,7 @@ pub async fn run_orchestrator_with_session(
                         // Un cambio de archivos invalida lecturas previas del manager; sin cambios,
                         // repetir el mismo encargo es un bucle
                         if report.files_changed {
+                            last_editor = report.id.clone();
                             runner.loop_guard.note_mutation();
                             work_written = true;
                             reviews = 0;

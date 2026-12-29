@@ -30,6 +30,8 @@ struct State {
     blocks: usize,
     written_unread: bool,
     pages: Vec<PathBuf>,
+    /// Archivos que algún agente leyó o escribió en esta petición.
+    seen: Vec<PathBuf>,
 }
 
 /// Lo que comparten todos los agentes de una petición: el texto del usuario, sus fuentes y el tiempo.
@@ -297,6 +299,18 @@ impl SourceGate {
         if html && !st.pages.iter().any(|p| p == file) {
             st.pages.push(file.to_path_buf());
         }
+    }
+
+    /// Anota un archivo cuyo contenido ya vio algún agente; el último visto queda al final.
+    pub fn note_seen(&self, file: &Path) {
+        let mut st = self.state.lock().unwrap();
+        st.seen.retain(|p| p != file);
+        st.seen.push(file.to_path_buf());
+    }
+
+    /// Lo visto en la petición, primero lo más reciente.
+    pub fn seen(&self) -> Vec<PathBuf> {
+        self.state.lock().unwrap().seen.iter().rev().cloned().collect()
     }
 
     pub fn pages(&self) -> Vec<PathBuf> {

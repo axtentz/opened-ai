@@ -134,6 +134,10 @@ fn config(base_url: &str, extra_agents: &str) -> HarnessConfig {
     serde_yaml::from_str(&yaml).unwrap()
 }
 
+fn task(agent: &str, brief: &str) -> crate::core::assignment::Assignment {
+    crate::core::assignment::Assignment { agent: agent.into(), brief: brief.into(), ..Default::default() }
+}
+
 fn tmp_ws(tag: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!(
         "oai_e2e_{}_{}_{}",
@@ -677,7 +681,7 @@ async fn running_out_of_time_ends_with_a_report() {
     let cfg = config(&url, EXPLORER);
     let client = LlamaClient::new(cfg.server.clone()).unwrap();
     let gate = SourceGate::from_request(&ws, "pide algo").already_closing();
-    let rep = crate::core::subagent::run_subagent_with_sources(&client, &cfg, &ws, "explorer", "mira", None, &gate).await.unwrap();
+    let rep = crate::core::subagent::run_subagent_with_sources(&client, &cfg, &ws, &task("explorer", "mira"), &gate).await.unwrap();
     assert_eq!(rep.status, "TIME_LIMIT");
     assert!(rep.summary_deliverable.contains("falta B") && !rep.is_progress());
     assert!(mock.requests.lock().unwrap()[0]["tools"].is_null());
@@ -859,5 +863,61 @@ async fn a_proven_loop_closes_with_a_report_and_slow_progress_does_not() {
     let client = LlamaClient::new(cfg.server.clone()).unwrap();
     let sum = run_orchestrator(&client, &cfg, &ws, "resume todo").await.unwrap();
     assert!(!sum.completed && sum.final_response.contains("Solo pude leer") && sum.final_response.contains("repetía"), "{}", sum.final_response);
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[tokio::test]
+async fn a_subagent_asks_and_resumes_with_everything_it_already_knew() {
+    let ws = tmp_ws("resume");
+    std::fs::write(ws.join("notas.txt"), "clave: azul\n").unwrap();
+    let (url, mock) = start_mock(vec![
+        sse_tool_call("delegate_subagent", json!({ "agent_name": "dev", "task_brief": "crea a.txt según notas.txt", "files": ["a.txt"] })),
+        sse_tool_call("read_file", json!({ "path": "notas.txt" })),
+        sse_text("Me falta un dato.\nPREGUNTA: ¿en qué idioma?"),
+        sse_tool_call("delegate_subagent", json!({ "agent_name": "dev", "task_brief": "En español.", "resume": "dev-1" })),
+        sse_tool_call("write_file", json!({ "path": "a.txt", "content": "azul" })),
+        sse_text("Creado a.txt"),
+        sse_text("Listo"),
+    ])
+    .await;
+    let cfg = config(&url, DEV);
+    let client = LlamaClient::new(cfg.server.clone()).unwrap();
+    let sum = run_orchestrator(&client, &cfg, &ws, "haz lo de las notas").await.unwrap();
+    assert!(sum.completed && ws.join("a.txt").exists());
+    let reqs = mock.requests.lock().unwrap();
+    let asked = reqs[3].to_string();
+    assert!(asked.contains("NEEDS_INPUT") && asked.contains("¿en qué idioma?") && asked.contains("dev-1"), "{}", asked);
+    // El retomado conserva la lectura anterior y recibe la respuesta
+    let resumed = reqs[4].to_string();
+    assert!(resumed.contains("clave: azul") && resumed.contains("En español.") && resumed.contains("crea a.txt"), "{}", resumed);
+    // El manager nunca ve lo que leyó el subagente
+    assert!(!reqs[6].to_string().contains("clave: azul"));
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[tokio::test]
+async fn what_was_read_travels_with_the_assignment_and_missing_files_are_noticed() {
+    let ws = tmp_ws("paquete");
+    std::fs::write(ws.join("contrato.md"), "puerto 8123\n").unwrap();
+    let (url, mock) = start_mock(vec![
+        sse_tool_call("read_file", json!({ "path": "contrato.md" })),
+        sse_tool_call("delegate_subagent", json!({ "agent_name": "explorer", "task_brief": "crea x.txt", "files": ["x.txt"] })),
+        sse_tool_call("delegate_subagent", json!({ "agent_name": "dev", "task_brief": "crea x.txt según contrato.md", "files": ["x.txt"] })),
+        sse_text("Hecho"),
+        sse_text("Sigo sin crearlo"),
+        sse_text("Fin"),
+    ])
+    .await;
+    let cfg = config(&url, &format!("{}{}", EXPLORER, DEV));
+    let client = LlamaClient::new(cfg.server.clone()).unwrap();
+    run_orchestrator(&client, &cfg, &ws, "monta el servicio").await.unwrap();
+    let reqs = mock.requests.lock().unwrap();
+    // Quien no puede escribir no recibe el encargo: se avisa sin gastar un turno suyo
+    assert!(reqs[2]["model"] == "mgr" && reqs[2].to_string().contains("Pueden hacerlo: dev."));
+    let first = last_user_text(&reqs[3]);
+    assert!(first.contains("puerto 8123") && first.contains("no hace falta que los vuelvas a abrir"), "{}", first);
+    assert!(last_user_text(&reqs[4]).contains("ENTREGA INCOMPLETA"));
+    let report = reqs[5].to_string();
+    assert!(report.contains("Estado: INCOMPLETE") && report.contains("no existe x.txt"), "{}", report);
     let _ = std::fs::remove_dir_all(&ws);
 }
