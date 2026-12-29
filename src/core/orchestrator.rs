@@ -1,5 +1,5 @@
 use crate::config::HarnessConfig;
-use crate::core::assignment::Assignment;
+use crate::core::assignment::{relative, Assignment};
 use crate::core::autonomy;
 use crate::core::checkpoint::create_git_checkpoint;
 use crate::core::client::{sanitize_tool_calls_for_storage, ChatMessage, LlamaClient, SlotOutcome};
@@ -255,13 +255,17 @@ impl Stop {
 struct OwnWork {
     used: usize,
     limit: usize,
+    /// Turnos en los que se rechazó alguna lectura; el último queda en `refused_in`.
     refused: usize,
+    refused_in: usize,
     told: bool,
+    /// Lo que se rechazó y nadie ha leído todavía: si se olvida, el modelo rellena el hueco inventando.
+    unread: Vec<String>,
     /// Quién puede leer y quién puede editar en esta configuración.
     advice: String,
 }
 
-/// Lecturas rechazadas antes de ceder: insistir con quien no consigue delegar solo gasta tiempo.
+/// Turnos con lecturas rechazadas antes de ceder: insistir con quien no consigue delegar solo gasta tiempo.
 const MAX_READS_REFUSED: usize = 2;
 
 impl OwnWork {
@@ -279,7 +283,7 @@ impl OwnWork {
             .filter_map(|(n, what)| n.map(|n| format!("{}: `{}`", what, n)))
             .collect();
         let limit = if who.is_empty() { usize::MAX } else { limit };
-        Self { used: 0, limit, refused: 0, told: false, advice: who.join("; ") }
+        Self { used: 0, limit, refused: 0, refused_in: 0, told: false, unread: Vec::new(), advice: who.join("; ") }
     }
 
     fn message(&self) -> String {
@@ -290,8 +294,10 @@ impl OwnWork {
     }
 
     /// `Some(aviso)` si esta lectura debe hacerla otro. Un detalle corto siempre se permite.
-    fn refuse_read(&mut self, workspace: &Path, tool: &str, raw_args: &str) -> Option<String> {
-        if self.used < self.limit || self.refused >= MAX_READS_REFUSED || !matches!(tool, "read_file" | "web_rag") {
+    fn refuse_read(&mut self, workspace: &Path, step: usize, tool: &str, raw_args: &str) -> Option<String> {
+        // Las lecturas de un mismo turno se piden a la vez: se tratan todas igual
+        let spent = self.refused >= MAX_READS_REFUSED && self.refused_in != step;
+        if self.used < self.limit || spent || !matches!(tool, "read_file" | "web_rag") {
             return None;
         }
         let args: serde_json::Value = serde_json::from_str(raw_args).unwrap_or_default();
@@ -307,8 +313,26 @@ impl OwnWork {
         if cost <= self.limit / 8 {
             return None;
         }
-        self.refused += 1;
+        if self.refused_in != step {
+            self.refused += 1;
+            self.refused_in = step;
+        }
+        if let Some(p) = args["path"].as_str().map(|p| p.replace('\\', "/")).filter(|p| !self.unread.contains(p)) {
+            self.unread.push(p);
+        }
         Some(self.message())
+    }
+
+    /// Recuerda lo que sigue sin leer, quitando lo que algún agente ya abrió.
+    fn unread_note(&mut self, workspace: &Path, sources: &SourceGate) -> Option<String> {
+        if self.unread.is_empty() {
+            return None;
+        }
+        let seen: Vec<String> = sources.seen().iter().map(|f| relative(workspace, f).to_lowercase()).collect();
+        self.unread.retain(|p| !seen.contains(&relative(workspace, &workspace.join(p)).to_lowercase()));
+        (!self.unread.is_empty()).then(|| {
+            format!("[SIN LEER]: {}. Nadie conoce aún su contenido: encárgalo o léelo antes de escribir algo que dependa de él.", self.unread.join(", "))
+        })
     }
 
     /// Suma lo hecho y devuelve el aviso la primera vez que se pasa del límite escribiendo.
@@ -779,7 +803,8 @@ pub async fn run_orchestrator_with_session(
                     ms: t_del.elapsed().as_millis(),
                     preview: result_text.chars().take(600).collect(),
                 });
-                session.messages.push(ChatMessage::tool_result(&tc.id, tool_name, result_text));
+                let owed = own.unread_note(workspace, &sources).map(|n| format!("\n\n{}", n)).unwrap_or_default();
+                session.messages.push(ChatMessage::tool_result(&tc.id, tool_name, result_text + &owed));
 
                 if stalled {
                     consecutive_subagent_stalls += 1;
@@ -822,13 +847,16 @@ pub async fn run_orchestrator_with_session(
                 create_git_checkpoint(workspace, "pre-ti_manager").await;
             }
             // En la corrección final ya se sabe qué falla: no se manda a otro a mirarlo
-            if let Some(msg) = own.refuse_read(workspace, tool_name, &tc.function.arguments).filter(|_| fix_rounds == 0) {
+            if let Some(msg) = own.refuse_read(workspace, step, tool_name, &tc.function.arguments).filter(|_| fix_rounds == 0) {
                 tui_hud::push_notice(0, false, "📐 Tarea larga: el resto se encarga a subagentes.");
                 session.messages.push(ChatMessage::tool_result(&tc.id, tool_name, msg));
                 continue;
             }
             let mut out = runner.run_tool(tc, &format!("turno {}", turn_tag)).await;
             if let Some(msg) = own.add(tool_name, &tc.function.arguments, &out.text).filter(|_| out.ok && fix_rounds == 0) {
+                out.text.push_str(&format!("\n\n{}", msg));
+            }
+            if let Some(msg) = own.unread_note(workspace, &sources) {
                 out.text.push_str(&format!("\n\n{}", msg));
             }
             if out.ok && is_edit_tool(tool_name) {
