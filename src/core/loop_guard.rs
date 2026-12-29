@@ -288,6 +288,11 @@ impl LoopGuard {
     pub fn note_mutation(&mut self) {
         self.recent.clear();
     }
+
+    /// Un comando de shell pudo cambiar archivos, pero repetir el mismo comando sigue siendo un bucle.
+    pub fn note_shell(&mut self) {
+        self.recent.retain(|s| s.starts_with("shell_exec::"));
+    }
 }
 
 #[cfg(test)]
@@ -302,6 +307,19 @@ mod tests {
         assert!(g.check_call("read_file", r#"{"path":"a"}"#).is_err());
         g.note_mutation();
         assert!(g.check_call("read_file", r#"{"path":"a"}"#).is_ok());
+    }
+
+    #[test]
+    fn same_shell_command_is_a_loop_until_a_file_changes() {
+        let mut g = LoopGuard::new(2);
+        let c = r#"{"command":"cargo test"}"#;
+        for _ in 0..2 {
+            assert!(g.check_call("shell_exec", c).is_ok());
+            g.note_shell();
+        }
+        assert!(g.check_call("shell_exec", c).is_err());
+        g.note_mutation();
+        assert!(g.check_call("shell_exec", c).is_ok());
     }
 
     #[test]

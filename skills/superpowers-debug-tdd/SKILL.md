@@ -3,13 +3,17 @@ name: superpowers-debug-tdd
 description: "Disciplina de ingeniería de obra/superpowers: Depuración Sistemática en 4 Fases, TDD y Puerta de Verificación Estricta."
 triggers:
   - bug
-  - error
-  - fix
-  - test
   - tdd
-  - refactor
+  - debug
+  - depura
+  - depurar
   - falla
-  - compila
+  - falla el test
+  - no compila
+  - regresión
+  - regression
+agents:
+  - semi_sr_dev
 ---
 
 # ⚡ Skill: Superpowers Engineering — Systematic Debugging & Verification Gate

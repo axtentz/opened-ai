@@ -1,0 +1,14 @@
+# Buscador propio para `web_rag`, sin CAPTCHA ni claves de API. Solo accesible desde este equipo.
+#   1. En `settings.yml` cambia `secret_key` por un texto largo y aleatorio.
+#   2. docker compose up -d
+#   3. En la config de oai:  web: { searxng_url: "http://127.0.0.1:8888" }   (o variable SEARXNG_URL)
+#   4. oai status   → «Buscador: [OK] SearXNG …»
+services:
+  searxng:
+    image: docker.io/searxng/searxng:latest
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8888:8080"
+    volumes:
+      - ./settings.yml:/etc/searxng/settings.yml:ro
+    mem_limit: 512m

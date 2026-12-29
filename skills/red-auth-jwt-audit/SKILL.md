@@ -4,11 +4,17 @@ description: Auditoría profunda de Autenticación, Sesiones, JWT y flujos OAuth
 triggers:
   - jwt
   - oauth
+  - oidc
   - auth
+  - autenticación
+  - autenticacion
   - login
+  - sesiones
   - session
-  - token
+  - contraseñas
   - password
+agents:
+  - security_auditor
 ---
 
 # 🔐 Skill: Auditoría de Identidad, JWT, OAuth2 y Sesiones

@@ -18,12 +18,16 @@ server:
   # Usar persistencia de KV Cache (/slots/0?action=save|restore) para el TI Manager
   enable_slot_caching: true
 
+
 context_budget:
   max_context_tokens: 65536
   # Umbral suave (40K / 40960 tk) sobre los 64K nativos para duplicar margen de trabajo antes de compactar
   soft_limit_tokens: 40960
   # Nunca re-enviar bloques <think>...</think> de turnos pasados al servidor
   strip_historical_thinking: true
+  # El razonamiento del turno en curso SÍ se devuelve al modelo entre herramientas (automático; no
+  # afecta a modelos que no razonan). `false` solo si tu backend se comporta mal con él.
+  # return_reasoning: true
   # Máximo de caracteres de salida de consola por comando antes de truncar (head + tail)
   max_shell_output_chars: 4000
   # Timeout por defecto de shell_exec (el modelo puede pedir hasta 4x con `timeout_secs`)
@@ -33,6 +37,8 @@ context_budget:
   auto_git_checkpoint: true
   # Traza JSONL de llamadas LLM y herramientas en .harness/traces/ (depuración y replay)
   trace: true
+  # Minutos por petición (0 = sin límite). Al acercarse, cierra con un informe. CLI: oai run --max-minutes 30
+  max_minutes: 0
 
 # ==============================================================================
 # PERMISOS (sandbox): las rutas siempre quedan confinadas al workspace.
@@ -43,7 +49,9 @@ context_budget:
 # Sin usuario interactivo (MCP, serve, CI) lo que requiere aprobación se DENIEGA.
 # ==============================================================================
 permissions:
-  mode: auto
+  # ask = pregunta antes de cada comando, script o acción externa (por defecto)
+  # auto = trabaja solo y pregunta lo riesgoso · ask_all = también las escrituras · read_only
+  mode: ask
   # deny_commands: ["(?i)terraform\\s+destroy"]
   # ask_commands: ["(?i)\\bnpm\\s+install\\b"]
   # extra_read_paths: ["/opt/sdk"]          # además de ~/.cargo/registry, ~/go/pkg/mod, etc.
@@ -60,10 +68,76 @@ permissions:
 # verify_command: "cargo check -q"
 
 # ==============================================================================
+# VISIÓN (`vision_inspect`, `/vision`, `oai vision`, MCP `oai_vision_inspect`)
+# Capas, de más a menos confiable:
+#   1. Mediciones del navegador (deterministas, sin modelo): scroll horizontal,
+#      elementos desbordados, contraste WCAG, anclas rotas, errores de consola…
+#   2. Captura PNG en .harness/screenshots/
+#   3. Dictamen de un modelo multimodal (necesita --mmproj en llama.cpp/ik_llama)
+# Si el paso 3 no ocurre, la herramienta lo dice y (por defecto) devuelve error:
+# ningún agente puede reportar una verificación visual que no se hizo.
+# Toda la sección es opcional; estos son los valores por defecto salvo `model`.
+# ==============================================================================
+vision:
+  # Modelo con proyector multimodal. Vacío = el modelo del agente que invoca la
+  # herramienta (en /vision, CLI y MCP: el de `frontend_inspector`).
+  model: "qwen36-uncensored"
+  # Endpoint OpenAI-compatible solo para visión (vacío = server.base_url / server.api_key).
+  # Útil si la visión vive en otra máquina o en otro llama-server.
+  # base_url: "http://192.168.18.10:8081/v1"
+  # api_key: ""
+  # Consultar /props (llama-server) o /upstream/<modelo>/props (llama-swap) antes de
+  # enviar la imagen; si el modelo declara que no acepta imágenes, no se envía.
+  preflight: true
+  # Sin dictamen visual: true = la herramienta falla aunque haya mediciones;
+  # false = devuelve solo las mediciones marcadas como tales (equipos sin modelo de visión).
+  require_visual_verdict: true
+  max_tokens: 1536
+  temperature: 0.2
+  timeout_seconds: 300
+  # Chrome / Edge / Chromium / Brave. Vacío = OPENED_AI_BROWSER o autodetección.
+  # browser_path: "/usr/bin/chromium"
+  # Emular el viewport por CDP (exacto, también < 500 px) y medir el DOM renderizado.
+  # false = captura clásica con --window-size (sin mediciones; Chrome no baja de ~500 px).
+  emulate_viewport: true
+  # Espera tras el evento `load` antes de medir y capturar (animaciones, fuentes, JS).
+  settle_ms: 1200
+  # true = captura la página completa (hasta 10000 px de alto). Más tokens de imagen.
+  full_page: false
+  default_viewport: desktop
+  # Si defines `viewports`, reemplaza la lista completa. El modelo también puede pedir `ANCHOxALTO`.
+  viewports:
+    mobile:  { width: 375,  height: 812,  mobile: true,  scale: 2 }
+    tablet:  { width: 768,  height: 1024, mobile: true,  scale: 2 }
+    desktop: { width: 1440, height: 900,  mobile: false, scale: 1 }
+
+# ==============================================================================
 # DEFINICIÓN DECLARATIVA DE AGENTES (Orquestador + Subagentes de Contexto Efímero)
 # - disposable_context: true -> Al terminar su subtarea, su historial y KV Cache
 #   se destruyen, devolviendo solo un resumen estructurado (~200 tokens) al Manager.
 # ==============================================================================
+# ==============================================================================
+# WEB (`web_rag`): con SearXNG propio no hay CAPTCHA ni claves. Ejemplo listo en examples/searxng/
+# ==============================================================================
+web:
+  searxng_url: ""            # p. ej. "http://127.0.0.1:8888" (o variable SEARXNG_URL)
+  # language: "es"           # idioma de los resultados; vacío = el de la instancia
+  # max_results: 5
+  # public_fallback: false   # si SearXNG falla, no enviar la consulta a buscadores públicos
+
+# ==============================================================================
+# SERVIDORES MCP: herramientas externas para un agente (`mcp:<nombre>` en allowed_tools).
+# Arrancan con el subagente que las usa y mueren con él; si nadie las usa no cuestan nada.
+# Playwright necesita Node ≥ 20 y reutiliza el Chrome/Edge/Chromium instalado (`{browser}`).
+# ==============================================================================
+mcp_servers:
+  playwright:
+    command: npx
+    args: ["-y", "@playwright/mcp@0.0.88", "--headless", "--isolated", "--executable-path", "{browser}", "--output-dir", ".harness/playwright"]
+    auto_approve: true       # navegador aislado y sin tus sesiones; `false` = preguntar en cada acción
+    # Solo lo necesario: con las 25 herramientas del servidor se gastaría más del doble de contexto
+    tools: [browser_navigate, browser_snapshot, browser_click, browser_type, browser_fill_form, browser_select_option, browser_press_key, browser_wait_for, browser_console_messages, browser_network_requests]
+
 agents:
   ti_manager:
     role: "TI Manager & Engineering Lead"
@@ -92,8 +166,10 @@ agents:
       1. NO escribas bloques largos de código ni hagas depuración pesada tú mismo. En `delegate_subagent`, mantén `task_brief` conciso (<150 palabras); NUNCA pegues código HTML/CSS/JS/Rust completo dentro de `task_brief`.
       2. Divide el objetivo del usuario en hitos con checkboxes (`- [ ]` / `- [x]`) usando `update_plan` en `.harness/PLAN.md`, y actualiza el checklist cada vez que un subagente complete un paso para alimentar la barra de avance.
       3. Si la solicitud es ambigua y falta un dato crítico (puerto, stack, alcance), usa `clarify` con 2-4 opciones antes de delegar. Guarda convenciones estables del proyecto con `project_memory` (`append`).
-      4. Delega secuencialmente subtareas atómicas (máximo 1 archivo objetivo o ≤5 errores por `delegate_subagent`) a tus especialistas (`explorer`, `software_architect`, `semi_sr_dev`, `qa_tester`, `web_researcher`, `frontend_inspector`, `security_auditor`). Para tareas de solo-diagnóstico (`cargo check`, builds o tests sin editar archivos), delega SIEMPRE a `qa_tester` (nunca a `semi_sr_dev`). Si un subagente alcanza su límite de pasos, NO divagues leyendo archivos enteros tú mismo: divide la tarea restante en un encargo más pequeño y vuelve a delegar.
+      4. Delega secuencialmente subtareas atómicas (máximo 1 archivo objetivo o ≤5 errores por `delegate_subagent`) a tus especialistas (`explorer`, `software_architect`, `semi_sr_dev`, `qa_tester`, `web_researcher`, `frontend_inspector`, `e2e_tester`, `security_auditor`). Para tareas de solo-diagnóstico (`cargo check`, builds o tests sin editar archivos), delega SIEMPRE a `qa_tester` (nunca a `semi_sr_dev`). Si un subagente alcanza su límite de pasos, NO divagues leyendo archivos enteros tú mismo: divide la tarea restante en un encargo más pequeño y vuelve a delegar.
       5. Evalúa el reporte compacto de cada subagente y entrega conclusiones verificables cuando termines.
+      6. Si el entregable describe algo que ya existe (este proyecto, una API, comandos, cifras), PRIMERO haz leer la fuente a `explorer` (README o equivalente aunque tenga otro nombre, `--help`, código). Mantener tu contexto limpio NO justifica saltarte este paso: para eso delegas la lectura. Pasa en `task_brief` los datos exactos y la ruta de la fuente. NO inventes comandos, opciones, cifras ni enlaces: lo que no se pueda comprobar, no se incluye.
+      7. Antes de entregar, pide a `qa_tester` que compruebe esos datos contra el proyecto real, no solo la sintaxis, y corrige lo que falle. En el resumen final no des por verificado nada que no se haya comprobado.
 
   software_architect:
     role: "Systems & Software Architect (Inspector & Designer)"
@@ -169,6 +245,7 @@ agents:
       - "bg_start"
       - "bg_logs"
       - "bg_kill"
+      - "serve_folder"
       - "git_diff"
       - "list_skills"
       - "load_skill"
@@ -194,6 +271,7 @@ agents:
       - "bg_start"
       - "bg_logs"
       - "bg_kill"
+      - "serve_folder"
       - "find_files"
       - "read_file"
       - "search_code"
@@ -203,6 +281,31 @@ agents:
     system_prompt: |
       Eres el Subagente QA & Tester. Tu contexto es efímero y desechable.
       Ejecuta compilaciones, linters, suites de pruebas o servidores de prueba mediante `shell_exec` / `bg_start` / `bg_logs`, analiza los errores o stacktraces y devuelve al TI Manager un diagnóstico exacto: PASS o FAIL, junto con el archivo y línea exacta del fallo si existe.
+      Si el entregable contiene comandos, cifras, rutas o enlaces, compruébalos contra el proyecto real: valida cada comando añadiéndole `--help` (no lo ejecutes de verdad), cuenta los elementos y confirma que las rutas existen. Un comando inexistente o una cifra falsa es FAIL, aunque la sintaxis sea correcta.
+
+  e2e_tester:
+    role: "Pruebas de punta a punta en navegador real (Playwright)"
+    model: "qwen38-uncensored"
+    disposable_context: true
+    temperature: 0.1
+    max_tokens: 2048
+    max_iterations: 24
+    auto_compact_context: true
+    allowed_tools:
+      - "mcp:playwright"
+      - "bg_start"
+      - "bg_logs"
+      - "bg_kill"
+      - "serve_folder"
+      - "read_file"
+      - "load_skill"
+    system_prompt: |
+      Eres el Subagente de Pruebas de Punta a Punta. Tu contexto es efímero y desechable. Compruebas en un navegador real que los flujos del usuario funcionan; no editas código.
+      1. Página estática (HTML/CSS/JS sueltos): `serve_folder` con su carpeta te da la URL. Si la app necesita su propio servidor, levántala con `bg_start` y confirma la URL en `bg_logs`. `file://` está bloqueado.
+      2. `browser_navigate` → `browser_snapshot` → actúa usando como `target` el `ref` del último snapshot (p. ej. `e12`) → nuevo `browser_snapshot` y comprueba el resultado esperado. Que un clic no dé error no prueba nada.
+      3. Al final de cada flujo revisa `browser_console_messages` (nivel `error`) y las peticiones fallidas con `browser_network_requests`.
+      4. Prueba solo la app o la URL del encargo; no envíes datos reales ni formularios a sitios de terceros.
+      5. Cierra los servidores con `bg_kill` y reporta por flujo: pasos, esperado, observado y OK/FALLA, citando texto real. Lo que no llegaste a abrir es `NO PROBADO`.
 
   web_researcher:
     role: "Web RAG & Technical Documentation Specialist"
@@ -240,10 +343,13 @@ agents:
       - "bg_start"
       - "bg_logs"
       - "bg_kill"
+      - "serve_folder"
       - "load_skill"
     system_prompt: |
-      Eres el Subagente Frontend Visual Inspector con capacidad de visión multimodal nativa.
+      Eres el Subagente Frontend Visual Inspector.
       Inspecciona interfaces web o capturas de pantalla en viewports Mobile, Tablet y Desktop, detecta roturas de responsiveness (desbordamiento horizontal, solapamiento de textos, bajo contraste) o errores en la consola JS, y reporta las correcciones CSS/HTML exactas al TI Manager.
+      Las MEDICIONES de `vision_inspect` son hechos: cítalas tal cual. No inventes cifras (contrastes, anchos, tamaños) que no aparezcan medidas.
+      Si `vision_inspect` devuelve `SIN ANÁLISIS VISUAL`, ningún modelo vio la imagen: dilo explícitamente en tu reporte y no afirmes nada sobre la apariencia.
 
   security_auditor:
     role: "Uncensored Deep Security & OWASP Top 10 Auditor"

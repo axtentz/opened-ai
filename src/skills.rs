@@ -10,6 +10,9 @@ pub struct SkillMetadata {
     pub description: String,
     #[serde(default)]
     pub triggers: Vec<String>,
+    /// Agentes que la reciben automáticamente (vacío = todos). `load_skill` no se limita.
+    #[serde(default)]
+    pub agents: Vec<String>,
     #[serde(skip)]
     pub file_path: PathBuf,
 }
@@ -98,6 +101,7 @@ fn parse_skill_frontmatter(skill_md: &Path) -> Option<SkillMetadata> {
             name: folder_name,
             description: "Skill personalizada (sin frontmatter YAML)".to_string(),
             triggers: Vec::new(),
+            agents: Vec::new(),
             file_path: skill_md.to_path_buf(),
         });
     }
@@ -168,31 +172,43 @@ pub fn load_skill_body(workspace: &Path, skill_name: &str) -> String {
 
 /// Evalúa automáticamente si el texto de la tarea (`task_brief`) coincide con los `triggers`
 /// de alguna `SKILL.md` instalada, inyectando hasta `max_skills` playbooks directamente en el
-/// contexto desechable del subagente (como hacen Claude Code / Superpowers / Claude-Red).
+/// contexto desechable del subagente. Con varias candidatas ganan las que más triggers aciertan.
+/// `agent` vacío = chat directo, sin filtro por agente (como hacen Claude Code / Superpowers / Claude-Red).
 pub fn match_triggered_skills(
     workspace: &Path,
     task_text: &str,
     max_skills: usize,
+    agent: &str,
 ) -> Option<(Vec<String>, String)> {
     let skills = discover_skills(workspace);
     let lower_task = task_text.to_lowercase();
     let mut matched_names = Vec::new();
     let mut combined_body = String::new();
 
-    for s in skills {
-        let hit = s.triggers.iter().any(|t| {
+    let hits = |s: &SkillMetadata| {
+        s.triggers.iter().filter(|t| {
             let tl = t.trim().to_lowercase();
             if tl.is_empty() {
                 return false;
             }
             // Coincidencia por límites de palabra para evitar falsos positivos de subcadenas
             // (ej. "ui" en "construir", "port" en "soporte", "env" en "enviar")
-            let pat = format!(r"(?i)(?:^|[^a-z0-9_]){}(?:$|[^a-z0-9_])", regex::escape(&tl));
+            let pat = format!(r"(?i)(?:^|[^\p{{L}}\p{{N}}_]){}(?:$|[^\p{{L}}\p{{N}}_])", regex::escape(&tl));
             Regex::new(&pat)
                 .map(|re| re.is_match(&lower_task))
                 .unwrap_or_else(|_| lower_task.contains(&tl))
-        });
-        if hit {
+        }).count()
+    };
+    let mut ranked: Vec<(usize, SkillMetadata)> = skills
+        .into_iter()
+        .filter(|s| agent.is_empty() || s.agents.is_empty() || s.agents.iter().any(|a| a == agent))
+        .map(|s| (hits(&s), s))
+        .filter(|(n, _)| *n > 0)
+        .collect();
+    ranked.sort_by_key(|(n, _)| std::cmp::Reverse(*n));
+
+    for (_, s) in ranked {
+        {
             if let Ok(raw) = fs::read_to_string(&s.file_path) {
                 matched_names.push(s.name.clone());
                 combined_body.push_str(&format!(
@@ -251,9 +267,16 @@ mod tests {
             );
         }
 
-        let matched = match_triggered_skills(ws, "Crea un diagrama mermaid de la API REST", 2);
+        let matched = match_triggered_skills(ws, "Crea un diagrama mermaid de la API REST", 2, "software_architect");
         let (matched_names, _) = matched.expect("Debería activar trigger mermaid / rest");
         assert!(matched_names.contains(&"mermaid-diagrams".to_string()));
+
+        // Encargos corrientes no arrastran manuales de seguridad ni de otros temas
+        let names = |task: &str, agent: &str| match_triggered_skills(ws, task, 2, agent).map(|m| m.0).unwrap_or_default();
+        assert!(names("Agrega un test al endpoint /login de la api web y envía el token", "semi_sr_dev").iter().all(|n| !n.starts_with("red-")));
+        assert!(names("Lee README.md y resume el proyecto web", "explorer").is_empty());
+        assert!(names("Audita el JWT y las sesiones del login", "security_auditor").contains(&"red-auth-jwt-audit".to_string()));
+        assert!(names("Prueba e2e del formulario con el navegador", "e2e_tester").contains(&"playwright-e2e".to_string()));
     }
 }
 

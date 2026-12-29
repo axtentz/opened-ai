@@ -106,7 +106,7 @@ pub fn tool_kind(tool: &str) -> &'static str {
         "write_file" | "apply_diff" | "update_plan" | "project_memory" => "edit",
         "shell_exec" | "bg_start" | "bg_kill" | "git_checkpoint" | "git_rollback" => "execute",
         "search_code" | "find_files" => "search",
-        "web_rag" | "vision_inspect" => "fetch",
+        "web_rag" | "vision_inspect" | "serve_folder" => "fetch",
         "delegate_subagent" | "clarify" => "think",
         _ => "other",
     }

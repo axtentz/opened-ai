@@ -3,13 +3,16 @@ name: rest-api-debug
 description: Protocolo sistemático de verificación para endpoints HTTP REST, autenticación JWT, CORS, payloads JSON y streams SSE.
 triggers:
   - rest
-  - api
-  - jwt
   - sse
-  - endpoint
   - cors
   - webhook
-  - relay
+  - endpoint
+  - endpoints
+  - api rest
+  - rest api
+agents:
+  - semi_sr_dev
+  - qa_tester
 ---
 
 # 🔌 Skill: Depuración Sistemática de APIs REST, JWT y SSE

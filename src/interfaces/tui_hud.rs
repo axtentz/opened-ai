@@ -953,6 +953,7 @@ pub fn format_tool_target(tool_name: &str, raw_args: &str) -> (&'static str, Str
         ),
         "list_skills" => ("Skills", "Descubrir skills".to_string()),
         "bg_start" => ("BgStart", args["name"].as_str().unwrap_or("proc").to_string()),
+        "serve_folder" => ("Serve", args["path"].as_str().unwrap_or(".").to_string()),
         "bg_logs" => ("BgLogs", args["name"].as_str().unwrap_or("proc").to_string()),
         "bg_kill" => ("BgKill", args["name"].as_str().unwrap_or("proc").to_string()),
         _ => ("Tool", tool_name.to_string()),
@@ -1648,9 +1649,9 @@ fn draw_footer<W: Write>(
     };
 
     let hint_text = if state.model_picker_open && !state.is_busy {
-        "Tab: Autocompletar │ ↑↓: Elegir modelo │ Enter: Activar │ Esc: Cerrar"
+        "Tab: Autocompletar │ ↑↓: Elegir modelo │ Enter: Activar │ Esc: Cerrar".to_string()
     } else {
-        "Enter: Enviar │ @agente <tarea> │ /help │ /model │ /plan │ /resume │ /think │ /exit"
+        format!("🔐 {} (Shift+Tab) │ @agente <tarea> │ /help │ /model │ /plan │ /resume │ /exit", crate::core::sandbox::mode().label())
     };
     let _ = write!(
         out,

@@ -2,11 +2,16 @@
 name: owasp-deep-audit
 description: Metodología avanzada de auditoría de código (Taint Analysis Source-to-Sink) para OWASP Top 10 y CWE Top 25.
 triggers:
-  - security
   - owasp
-  - audit
+  - security audit
+  - auditoría de seguridad
+  - auditoria de seguridad
   - vulnerabilidad
+  - vulnerabilidades
   - cve
+  - cwe
+agents:
+  - security_auditor
 ---
 
 # 🛡️ Skill: Metodología de Auditoría Profunda OWASP Top 10 (Source-to-Sink)

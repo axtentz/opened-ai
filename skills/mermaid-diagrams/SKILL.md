@@ -6,11 +6,13 @@ triggers:
   - diagrama
   - diagramas
   - diagram
-  - arquitectura
   - flowchart
-  - secuencia
-  - sequence
+  - diagrama de secuencia
+  - sequence diagram
   - erd
+agents:
+  - software_architect
+  - semi_sr_dev
 ---
 
 # 📊 Skill: Diagramas Técnicos con Mermaid (Zero-Image Overhead)
@@ -30,7 +32,7 @@ En `opened-ai` no generamos imágenes pesadas por difusión: producimos **diagra
    - ✅ `api["Relay HTTP (:8090/v1)"] --> swap["llama-swap (:8080)"]`
    - ❌ `api[Relay HTTP (:8090/v1)]` *(rompe el parser Mermaid)*
 2. **IDs ASCII simples sin espacios ni tildes:** `ti_mgr["TI Manager (qwen38)"]`, nunca `ti manager[...]`.
-3. **Sin HTML crudo (`<br/>`, `<b>`):** usa saltos de línea `\n` dentro de comillas `"Línea 1\nLínea 2"` cuando necesites dos renglones.
+3. **Saltos de línea:** usa `<br/>` dentro de comillas (`"Línea 1<br/>Línea 2"`); evita el resto de HTML.
 4. **Legibilidad (Regla 15–18 nodos):** si un sistema supera 18 nodos, divídelo en 2 diagramas enfocados (ej. Vista de Red + Secuencia de Request) en lugar de un gráfico ilegible.
 
 ## 3. Verificación antes de Entregar

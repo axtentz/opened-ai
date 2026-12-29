@@ -192,12 +192,12 @@ fn mcp_tools_catalog(config: &HarnessConfig) -> Vec<Value> {
         json!({
             "name": "oai_vision_inspect",
             "title": "Opened-AI: inspección visual",
-            "description": "Captura una URL/HTML con Chrome headless y la analiza con el modelo multimodal local.",
+            "description": "Mide una URL/HTML en un navegador headless con el viewport emulado (desbordes, contraste WCAG, anclas rotas, errores de consola), guarda la captura y, si el servidor tiene un modelo multimodal, añade su dictamen visual. Devuelve error si la imagen no pudo ser analizada.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "target": { "type": "string", "description": "URL, .html o imagen" },
-                    "viewport": { "type": "string", "enum": ["desktop", "tablet", "mobile"] },
+                    "viewport": { "type": "string", "description": "mobile | tablet | desktop (o los definidos en vision.viewports) o ANCHOxALTO, p. ej. 390x844" },
                     "prompt": { "type": "string" }
                 },
                 "required": ["target"]
@@ -285,7 +285,7 @@ async fn handle_tool_call(shared: &Arc<Shared>, tool: &str, args: &Value, progre
             let res = run_orchestrator(&shared.client, cfg, ws, goal).await;
             drop(fwd);
             match res {
-                Ok(sum) => (false, sum.final_response),
+                Ok(sum) => (!sum.completed, sum.final_response),
                 Err(e) => (true, format!("Error en TI Manager: {:#}", e)),
             }
         }
@@ -296,9 +296,10 @@ async fn handle_tool_call(shared: &Arc<Shared>, tool: &str, args: &Value, progre
         }
         "oai_vision_inspect" | "lh_vision_inspect" => {
             let extra = cfg.extra_read_dirs();
-            tool_result(tool_vision_inspect(args, ws, &cfg.server, Some(&extra)).await)
+            let fallback_model = cfg.agents.get("frontend_inspector").map(|a| a.model.as_str());
+            tool_result(tool_vision_inspect(args, ws, &cfg.server, &cfg.vision, fallback_model, Some(&extra)).await)
         }
-        "oai_web_rag" | "lh_web_rag" => tool_result(tool_web_rag(args, &cfg.permissions.allowed_private_hosts).await),
+        "oai_web_rag" | "lh_web_rag" => tool_result(tool_web_rag(args, &cfg.permissions.allowed_private_hosts, &cfg.web).await),
         "oai_catalog" | "lh_catalog" => {
             let mut out = String::from("Agentes:\n");
             let mut names: Vec<&String> = cfg.agents.keys().collect();

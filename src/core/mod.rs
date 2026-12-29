@@ -4,8 +4,10 @@ pub mod client;
 pub mod events;
 pub mod loop_guard;
 pub mod orchestrator;
+pub mod risk;
 pub mod runtime;
 pub mod sandbox;
+pub mod source_gate;
 pub mod subagent;
 
 /// Serializa corridas agénticas sobre el mismo workspace (proxy HTTP, MCP y ACP pueden recibir

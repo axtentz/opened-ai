@@ -16,6 +16,15 @@ pub struct HarnessConfig {
     pub permissions: PermissionsConfig,
     #[serde(default)]
     pub serve: ServeConfig,
+    /// Herramienta `vision_inspect`: modelo multimodal, navegador y viewports.
+    #[serde(default)]
+    pub vision: VisionConfig,
+    /// Buscador de `web_rag`.
+    #[serde(default)]
+    pub web: WebConfig,
+    /// Servidores MCP externos, por nombre. Un agente los usa con `mcp:<nombre>` en `allowed_tools`.
+    #[serde(default)]
+    pub mcp_servers: HashMap<String, McpServerConfig>,
     /// Comando de verificación por defecto para agentes que editan (ej. `cargo check`).
     /// Si pasa, el subagente queda `COMPLETED_VERIFIED`; si falla, recibe el error para corregir.
     #[serde(default)]
@@ -23,6 +32,71 @@ pub struct HarnessConfig {
     pub agents: HashMap<String, AgentConfig>,
     #[serde(skip)]
     pub loaded_from: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebConfig {
+    /// Instancia propia de SearXNG (p. ej. `http://127.0.0.1:8888`). Vacío = variable `SEARXNG_URL`.
+    #[serde(default)]
+    pub searxng_url: String,
+    /// Idioma de los resultados de SearXNG (`es`, `en`…). Vacío = el de la instancia.
+    #[serde(default)]
+    pub language: String,
+    #[serde(default = "d_web_results")]
+    pub max_results: usize,
+    /// `false` = con SearXNG configurado, si falla no se envía la consulta a buscadores públicos.
+    #[serde(default = "d_true")]
+    pub public_fallback: bool,
+}
+
+fn d_web_results() -> usize {
+    5
+}
+
+impl Default for WebConfig {
+    fn default() -> Self {
+        Self { searxng_url: String::new(), language: String::new(), max_results: d_web_results(), public_fallback: true }
+    }
+}
+
+impl WebConfig {
+    pub fn searxng(&self) -> Option<String> {
+        let url = match self.searxng_url.trim() {
+            "" => std::env::var("SEARXNG_URL").unwrap_or_default(),
+            u => u.to_string(),
+        };
+        Some(url.trim().trim_end_matches('/').to_string()).filter(|u| !u.is_empty())
+    }
+}
+
+/// Servidor MCP por stdio (`command` + `args`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpServerConfig {
+    pub command: String,
+    /// `{browser}` se sustituye por el navegador detectado (o `vision.browser_path`).
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: HashMap<String, String>,
+    /// Herramientas que recibe quien pide `mcp:<nombre>`. Vacío = todas (cada una gasta contexto).
+    #[serde(default)]
+    pub tools: Vec<String>,
+    /// En modo `auto`, no pedir aprobación para las que no son de solo lectura.
+    #[serde(default)]
+    pub auto_approve: bool,
+    #[serde(default = "d_mcp_startup")]
+    pub startup_timeout_seconds: u64,
+    #[serde(default = "d_mcp_timeout")]
+    pub timeout_seconds: u64,
+}
+
+fn d_mcp_startup() -> u64 {
+    120
+}
+fn d_mcp_timeout() -> u64 {
+    60
 }
 
 fn d_base_url() -> String {
@@ -99,6 +173,10 @@ pub struct ContextBudgetConfig {
     pub soft_limit_tokens: usize,
     #[serde(default = "d_true")]
     pub strip_historical_thinking: bool,
+    /// Devolver al modelo su propio razonamiento entre pasos de herramientas. Es automático según
+    /// lo que emita cada modelo; desactívalo solo si un backend se comporta mal con él.
+    #[serde(default = "d_true")]
+    pub return_reasoning: bool,
     #[serde(default = "d_shell_chars")]
     pub max_shell_output_chars: usize,
     /// Timeout por defecto de `shell_exec` (el modelo puede pedir hasta 4x con `timeout_secs`).
@@ -109,6 +187,10 @@ pub struct ContextBudgetConfig {
     /// Traza JSONL de eventos en `.harness/traces/`.
     #[serde(default = "d_true")]
     pub trace: bool,
+    /// Minutos para cada petición (0 = sin límite). Al acercarse, los agentes dejan de abrir trabajo
+    /// nuevo y el manager entrega un informe con lo hecho y lo pendiente. CLI: `oai run --max-minutes`.
+    #[serde(default)]
+    pub max_minutes: u64,
 }
 
 impl Default for ContextBudgetConfig {
@@ -117,23 +199,25 @@ impl Default for ContextBudgetConfig {
             max_context_tokens: d_max_ctx(),
             soft_limit_tokens: d_soft(),
             strip_historical_thinking: true,
+            return_reasoning: true,
             max_shell_output_chars: d_shell_chars(),
             shell_timeout_seconds: d_shell_timeout(),
             auto_git_checkpoint: true,
             trace: true,
+            max_minutes: 0,
         }
     }
 }
 
 fn d_mode() -> String {
-    "auto".into()
+    "ask".into()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PermissionsConfig {
-    /// `auto` (pregunta solo lo peligroso) · `ask` (pregunta shell y escrituras) ·
-    /// `read_only` · `yolo` (nunca pregunta; sigue bloqueando la lista destructiva).
+    /// `ask` (por defecto: pregunta cada comando) · `auto` (trabaja solo, pregunta lo riesgoso) ·
+    /// `ask_all` (también las escrituras) · `read_only` · `yolo` (nunca pregunta; sigue bloqueando la lista destructiva).
     #[serde(default = "d_mode")]
     pub mode: String,
     /// Regex extra que siempre se bloquean.
@@ -172,6 +256,142 @@ pub struct ServeConfig {
     /// Orígenes de navegador permitidos (CORS). Vacío = ningún navegador.
     #[serde(default)]
     pub allowed_origins: Vec<String>,
+}
+
+/// Configuración de `vision_inspect`. Todo es opcional: los valores por defecto funcionan con
+/// cualquier servidor OpenAI-compatible y cualquier Chrome/Edge/Chromium instalado.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VisionConfig {
+    /// Modelo multimodal (servido con `--mmproj`) que analiza las capturas.
+    /// Vacío = el modelo del agente que invoca la herramienta.
+    #[serde(default)]
+    pub model: String,
+    /// Endpoint OpenAI-compatible para la visión (`.../v1`). Vacío = `server.base_url`.
+    #[serde(default)]
+    pub base_url: String,
+    /// API key del endpoint de visión. Vacío = `server.api_key`.
+    #[serde(default)]
+    pub api_key: String,
+    /// Antes de enviar la imagen, consultar `/props` del servidor (llama.cpp / llama-swap)
+    /// y no enviarla si el modelo declara que no acepta imágenes.
+    #[serde(default = "d_true")]
+    pub preflight: bool,
+    /// Sin dictamen visual (sin modelo, sin `mmproj`, error HTTP…):
+    /// `true` = la herramienta FALLA (`ok=false`) aunque haya mediciones;
+    /// `false` = devuelve solo las mediciones, marcadas explícitamente como tales.
+    #[serde(default = "d_true")]
+    pub require_visual_verdict: bool,
+    #[serde(default = "d_vision_max_tokens")]
+    pub max_tokens: usize,
+    #[serde(default = "d_temp")]
+    pub temperature: f32,
+    #[serde(default = "d_vision_timeout")]
+    pub timeout_seconds: u64,
+    /// Ruta al navegador (Chrome/Edge/Chromium). Vacío = `OPENED_AI_BROWSER` o autodetección.
+    #[serde(default)]
+    pub browser_path: String,
+    /// Emular el viewport por CDP (`Emulation.setDeviceMetricsOverride`) y medir el DOM real.
+    /// `false` = captura clásica con `--window-size` (Chrome no baja de ~500 px de ancho).
+    #[serde(default = "d_true")]
+    pub emulate_viewport: bool,
+    /// Espera tras el evento `load` antes de medir/capturar (animaciones, fuentes, JS).
+    #[serde(default = "d_settle_ms")]
+    pub settle_ms: u64,
+    /// Capturar la página completa (no solo el viewport). Más tokens de imagen.
+    #[serde(default)]
+    pub full_page: bool,
+    /// Viewports disponibles por nombre. El modelo también puede pedir `ANCHOxALTO` (p. ej. `390x844`).
+    #[serde(default = "d_viewports")]
+    pub viewports: HashMap<String, ViewportSpec>,
+    /// Viewport cuando la llamada no indica ninguno.
+    #[serde(default = "d_default_viewport")]
+    pub default_viewport: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ViewportSpec {
+    pub width: u32,
+    pub height: u32,
+    /// Emula un dispositivo móvil (meta viewport, eventos táctiles, scrollbars overlay).
+    #[serde(default)]
+    pub mobile: bool,
+    /// devicePixelRatio emulado.
+    #[serde(default = "d_scale")]
+    pub scale: f64,
+}
+
+fn d_vision_max_tokens() -> usize {
+    1536
+}
+fn d_vision_timeout() -> u64 {
+    300
+}
+fn d_settle_ms() -> u64 {
+    1200
+}
+fn d_scale() -> f64 {
+    1.0
+}
+fn d_default_viewport() -> String {
+    "desktop".into()
+}
+fn d_viewports() -> HashMap<String, ViewportSpec> {
+    let vp = |width, height, mobile, scale| ViewportSpec { width, height, mobile, scale };
+    HashMap::from([
+        ("mobile".to_string(), vp(375, 812, true, 2.0)),
+        ("tablet".to_string(), vp(768, 1024, true, 2.0)),
+        ("desktop".to_string(), vp(1440, 900, false, 1.0)),
+    ])
+}
+
+impl Default for VisionConfig {
+    fn default() -> Self {
+        Self {
+            model: String::new(),
+            base_url: String::new(),
+            api_key: String::new(),
+            preflight: true,
+            require_visual_verdict: true,
+            max_tokens: d_vision_max_tokens(),
+            temperature: d_temp(),
+            timeout_seconds: d_vision_timeout(),
+            browser_path: String::new(),
+            emulate_viewport: true,
+            settle_ms: d_settle_ms(),
+            full_page: false,
+            viewports: d_viewports(),
+            default_viewport: d_default_viewport(),
+        }
+    }
+}
+
+impl VisionConfig {
+    /// Resuelve un viewport por nombre (`mobile`) o por dimensiones (`390x844`).
+    /// Devuelve `(etiqueta, spec)`; `None` si no existe.
+    pub fn resolve_viewport(&self, raw: &str) -> Option<(String, ViewportSpec)> {
+        let name = raw.trim().to_lowercase();
+        let name = if name.is_empty() { self.default_viewport.to_lowercase() } else { name };
+        if let Some((key, spec)) = self.viewports.iter().find(|(k, _)| k.to_lowercase() == name) {
+            return Some((format!("{}_{}x{}", key.to_lowercase(), spec.width, spec.height), spec.clone()));
+        }
+        let (w, h) = name.split_once('x')?;
+        let (w, h): (u32, u32) = (w.trim().parse().ok()?, h.trim().parse().ok()?);
+        if !(200..=7680).contains(&w) || !(200..=7680).contains(&h) {
+            return None;
+        }
+        let mobile = w < 800;
+        let spec = ViewportSpec { width: w, height: h, mobile, scale: if mobile { 2.0 } else { 1.0 } };
+        Some((format!("custom_{}x{}", w, h), spec))
+    }
+
+    /// Nombres de viewport configurados, ordenados por ancho.
+    pub fn viewport_names(&self) -> Vec<String> {
+        let mut v: Vec<(&String, &ViewportSpec)> = self.viewports.iter().collect();
+        v.sort_by_key(|(_, s)| s.width);
+        v.into_iter().map(|(n, s)| format!("{} ({}x{})", n, s.width, s.height)).collect()
+    }
 }
 
 fn d_temp() -> f32 {
@@ -364,7 +584,13 @@ impl HarnessConfig {
                 ));
             }
             for t in &a.allowed_tools {
-                if !known.contains(&t.as_str()) {
+                if let Some((server, _)) = crate::tools::mcp_client::parse_entry(t) {
+                    if name == "ti_manager" {
+                        errors.push(format!("agente `ti_manager`: `{}` solo se admite en subagentes", t));
+                    } else if !self.mcp_servers.contains_key(server) {
+                        errors.push(format!("agente `{}`: `{}` no está en `mcp_servers`", name, t));
+                    }
+                } else if !known.contains(&t.as_str()) {
                     errors.push(format!(
                         "agente `{}`: herramienta desconocida `{}` (válidas: {})",
                         name,
@@ -386,7 +612,7 @@ impl HarnessConfig {
         }
         if crate::core::sandbox::PermissionMode::parse(&self.permissions.mode).is_none() {
             errors.push(format!(
-                "permissions.mode `{}` inválido (auto | ask | read_only | yolo)",
+                "permissions.mode `{}` inválido (ask | auto | ask_all | read_only | yolo)",
                 self.permissions.mode
             ));
         }
@@ -394,6 +620,20 @@ impl HarnessConfig {
             if regex::Regex::new(re).is_err() {
                 errors.push(format!("permissions: regex inválida `{}`", re));
             }
+        }
+        for (name, vp) in &self.vision.viewports {
+            if !(200..=7680).contains(&vp.width) || !(200..=7680).contains(&vp.height) || !(vp.scale > 0.0 && vp.scale <= 4.0) {
+                errors.push(format!(
+                    "vision.viewports.{}: width/height entre 200 y 7680, scale entre 0 y 4",
+                    name
+                ));
+            }
+        }
+        if self.vision.resolve_viewport(&self.vision.default_viewport).is_none() {
+            errors.push(format!(
+                "vision.default_viewport `{}` no existe en vision.viewports",
+                self.vision.default_viewport
+            ));
         }
         if errors.is_empty() {
             Ok(())
@@ -580,7 +820,7 @@ fn first_non_empty_env(names: &[&str]) -> Option<String> {
     None
 }
 
-fn normalize_server_root(raw: &str) -> String {
+pub(crate) fn normalize_server_root(raw: &str) -> String {
     let trimmed = raw.trim().trim_end_matches('/');
     let trimmed = trimmed.strip_suffix("/v1").unwrap_or(trimmed).trim_end_matches('/');
     if trimmed.is_empty() {
@@ -631,6 +871,39 @@ mod tests {
             "agents:\n  ti_manager:\n    model: m\n    allowed_tools: [delegate_subagent]\n",
         )
         .unwrap()
+    }
+
+    #[test]
+    fn vision_section_is_optional_and_configurable() {
+        let cfg = sample_config();
+        assert!(cfg.vision.model.is_empty() && cfg.vision.preflight && cfg.vision.require_visual_verdict);
+        assert_eq!(cfg.vision.resolve_viewport("mobile").unwrap().1.width, 375);
+        assert_eq!(cfg.vision.resolve_viewport("").unwrap().0, "desktop_1440x900");
+        assert_eq!(cfg.vision.resolve_viewport("390x844").unwrap().0, "custom_390x844");
+        assert!(cfg.vision.resolve_viewport("watch").is_none());
+
+        let yaml = "vision:
+  model: vl
+  default_viewport: Phone
+  viewports:
+    Phone: { width: 360, height: 780, mobile: true, scale: 3 }
+agents:
+  ti_manager:
+    model: m
+";
+        let cfg: HarnessConfig = serde_yaml::from_str(yaml).unwrap();
+        cfg.validate().unwrap();
+        assert_eq!(cfg.vision.resolve_viewport("").unwrap().0, "phone_360x780");
+        assert!(cfg.vision.resolve_viewport("tablet").is_none());
+
+        let bad = "vision:
+  default_viewport: nada
+agents:
+  ti_manager:
+    model: m
+";
+        let cfg: HarnessConfig = serde_yaml::from_str(bad).unwrap();
+        assert!(format!("{:#}", cfg.validate().unwrap_err()).contains("default_viewport"));
     }
 
     #[test]
@@ -719,6 +992,16 @@ mod tests {
         let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("config/config.yaml");
         let cfg = HarnessConfig::load_from_file(&p).expect("config/config.yaml debe ser válida");
         assert!(cfg.agents["ti_manager"].allowed_tools.iter().any(|t| t == "git_rollback"));
+    }
+
+    #[test]
+    fn reasoning_is_on_unless_a_profile_turns_it_off() {
+        let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("config/config.yaml");
+        let cfg = HarnessConfig::load_from_file(&p).unwrap();
+        assert!(cfg.context_budget.return_reasoning);
+        for (id, a) in &cfg.agents {
+            assert!(a.reasoning_budget != Some(0), "{} sin razonamiento", id);
+        }
     }
 
     #[test]

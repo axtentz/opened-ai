@@ -4,15 +4,18 @@
 //! - despacho de herramientas con validación de argumentos, loop guard, HUD y eventos.
 
 use crate::config::HarnessConfig;
-use crate::core::client::{parse_valid_tool_args, ChatMessage, ChatRequest, ContextOverflow, LlamaClient, LlmResponse, ToolCall};
+use crate::core::client::{drop_past_reasoning, parse_valid_tool_args, ChatMessage, ChatRequest, ContextOverflow, LlamaClient, LlmResponse, ToolCall};
 use crate::core::events::{self, AgentEvent};
 use crate::core::loop_guard::LoopGuard;
+use crate::core::source_gate::SourceGate;
 use crate::core::subagent::compact_ephemeral_history;
 use crate::interfaces::tui_hud;
+use crate::tools::mcp_client::McpSession;
 use crate::tools::{execute_tool, ToolCtx, ToolOutput};
 use anyhow::Result;
 use serde_json::Value;
-use std::path::Path;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 /// Estimación barata de tokens (~3.2 chars/token para código y español mezclados + overhead por mensaje).
@@ -21,6 +24,7 @@ pub fn estimate_tokens(messages: &[ChatMessage]) -> usize {
         .iter()
         .map(|m| {
             m.content.as_ref().map(|c| c.len()).unwrap_or(0)
+                + m.reasoning_content.as_ref().map(|c| c.len()).unwrap_or(0)
                 + m.tool_calls
                     .as_ref()
                     .map(|tcs| tcs.iter().map(|t| t.function.arguments.len() + t.function.name.len() + 16).sum())
@@ -61,6 +65,16 @@ pub fn shrink_tool_outputs(messages: &mut [ChatMessage], keep_last: usize, max_c
     changed
 }
 
+/// Descarta el razonamiento de los pasos antiguos (conserva los `keep_last` más recientes).
+fn drop_old_reasoning(messages: &mut [ChatMessage], keep_last: usize) -> bool {
+    let mut changed = false;
+    for m in messages.iter_mut().rev().filter(|m| m.reasoning_content.is_some()).skip(keep_last) {
+        m.reasoning_content = None;
+        changed = true;
+    }
+    changed
+}
+
 pub struct AgentRunner<'a> {
     pub client: &'a LlamaClient,
     pub config: &'a HarnessConfig,
@@ -69,7 +83,16 @@ pub struct AgentRunner<'a> {
     pub depth: usize,
     pub allowed: Vec<String>,
     pub loop_guard: LoopGuard,
+    /// Fuentes que el encargo obliga a leer antes de escribir.
+    pub sources: Option<&'a SourceGate>,
+    /// Archivos cuyo contenido conoce este agente, y veces que se le frenó sobrescribir uno ajeno.
+    known_files: HashSet<PathBuf>,
+    /// Herramientas de servidores MCP abiertos para este agente (se cierran con él).
+    pub mcp: McpSession,
+    blind_blocks: HashMap<PathBuf, usize>,
 }
+
+const MAX_BLIND_BLOCKS: usize = 2;
 
 pub struct LlmParams<'a> {
     pub model: &'a str,
@@ -96,6 +119,10 @@ impl<'a> AgentRunner<'a> {
             depth,
             allowed,
             loop_guard: LoopGuard::new(2),
+            sources: None,
+            known_files: HashSet::new(),
+            blind_blocks: HashMap::new(),
+            mcp: McpSession::default(),
         }
     }
 
@@ -123,6 +150,13 @@ impl<'a> AgentRunner<'a> {
 
     fn fit_to_budget(messages: &mut Vec<ChatMessage>, budget: usize) -> bool {
         let mut changed = false;
+        // Lo primero que se sacrifica es el razonamiento viejo: los resultados de las herramientas
+        // son hechos. Así un modelo que piensa cabe también en ventanas de 8-16K.
+        for keep in [2, 1] {
+            if estimate_tokens(messages) > budget {
+                changed |= drop_old_reasoning(messages, keep);
+            }
+        }
         if estimate_tokens(messages) > budget {
             changed |= shrink_tool_outputs(messages, 2, 1200);
         }
@@ -133,12 +167,21 @@ impl<'a> AgentRunner<'a> {
         if estimate_tokens(messages) > budget {
             changed |= shrink_tool_outputs(messages, 0, 400);
         }
+        if estimate_tokens(messages) > budget {
+            changed |= drop_old_reasoning(messages, 0);
+        }
         changed
     }
 
     /// Llama al LLM con control de presupuesto y un reintento tras compactar si el servidor
     /// reporta desborde de contexto.
     pub async fn call_llm(&self, messages: &mut Vec<ChatMessage>, p: &LlmParams<'_>) -> Result<LlmResponse> {
+        let strip = self.config.context_budget.strip_historical_thinking;
+        if !self.config.context_budget.return_reasoning {
+            drop_old_reasoning(messages, 0);
+        } else if strip {
+            drop_past_reasoning(messages);
+        }
         let budget = self.prompt_budget(p.model, p.max_tokens, &p.tools).await;
         if Self::fit_to_budget(messages, budget) {
             tui_hud::push_notice(
@@ -147,7 +190,6 @@ impl<'a> AgentRunner<'a> {
                 &format!("· Contexto de @{} ajustado al presupuesto (~{} tk)", self.agent, budget),
             );
         }
-        let strip = self.config.context_budget.strip_historical_thinking;
         let mut attempt = 0;
         loop {
             let res = self
@@ -209,6 +251,15 @@ impl<'a> AgentRunner<'a> {
             );
             return ToolOutput { text: err_msg, ok: false, mutated: false };
         }
+        if let Some(msg) = self.sources.and_then(|s| s.check_write(name, &tc.function.arguments, &self.allowed)) {
+            tui_hud::push_notice(self.depth, true, &format!("⚠️ @{} debe leer la fuente citada antes de escribir.", self.agent));
+            return ToolOutput { text: msg, ok: false, mutated: false };
+        }
+        let file = tool_file(self.workspace, &tc.function.arguments);
+        if let Some(msg) = self.blind_overwrite(name, file.as_deref()) {
+            tui_hud::push_notice(self.depth, true, &format!("⚠️ @{} iba a sobrescribir un archivo sin leerlo.", self.agent));
+            return ToolOutput { text: msg, ok: false, mutated: false };
+        }
         if let Err(msg) = self.loop_guard.check_call(name, &tc.function.arguments) {
             tui_hud::push_notice(self.depth, true, &format!("⚠️ {}", msg));
             return ToolOutput { text: msg, ok: false, mutated: false };
@@ -235,9 +286,24 @@ impl<'a> AgentRunner<'a> {
             agent: &self.agent,
             allowed: &self.allowed,
         };
-        let out = execute_tool(&ctx, name, &tc.function.arguments).await;
+        let out = if name.starts_with("mcp__") {
+            let max_chars = self.config.context_budget.max_shell_output_chars;
+            self.mcp.call(&self.agent, name, &tc.function.arguments, max_chars).await
+        } else {
+            execute_tool(&ctx, name, &tc.function.arguments).await
+        };
+        if let Some(s) = self.sources.filter(|_| out.ok) {
+            s.note_tool(name, &tc.function.arguments);
+        }
+        if out.ok && matches!(name, "read_file" | "write_file" | "apply_diff") {
+            self.known_files.extend(tool_file(self.workspace, &tc.function.arguments));
+        }
         if out.mutated {
-            self.loop_guard.note_mutation();
+            if name == "shell_exec" {
+                self.loop_guard.note_shell();
+            } else {
+                self.loop_guard.note_mutation();
+            }
         }
         events::emit(AgentEvent::ToolEnd {
             id: tc.id.clone(),
@@ -249,6 +315,31 @@ impl<'a> AgentRunner<'a> {
         });
         out
     }
+
+    /// `write_file` reemplaza el archivo entero: si ya existe, el agente debe haberlo leído.
+    /// Cede tras unos avisos para no atascar a un modelo que no consigue cumplirlo.
+    fn blind_overwrite(&mut self, tool: &str, file: Option<&Path>) -> Option<String> {
+        let file = file?;
+        if tool != "write_file" || self.known_files.contains(file) || !self.allowed.iter().any(|t| t == "read_file") {
+            return None;
+        }
+        let size = std::fs::metadata(file).ok().filter(|m| m.is_file() && m.len() > 0)?.len();
+        let blocks = self.blind_blocks.entry(file.to_path_buf()).or_default();
+        if *blocks >= MAX_BLIND_BLOCKS {
+            return None;
+        }
+        *blocks += 1;
+        Some(format!(
+            "[ERROR SOBRESCRITURA A CIEGAS]: el archivo ya existe ({} bytes) y no lo has leído; no se escribió nada. Ábrelo con `read_file` y luego cambia solo lo necesario con `apply_diff`, o reenvía `write_file` si de verdad debe reemplazarse entero.",
+            size
+        ))
+    }
+}
+
+/// Ruta canónica del argumento `path` (solo si el archivo existe).
+fn tool_file(workspace: &Path, raw_args: &str) -> Option<PathBuf> {
+    let args: Value = serde_json::from_str(raw_args).ok()?;
+    workspace.join(args["path"].as_str()?).canonicalize().ok()
 }
 
 #[cfg(test)]

@@ -32,14 +32,23 @@ pub fn interactive_approver() -> sandbox::ApproverFn {
                 "🔐 @{} quiere ejecutar `{}`:\n{}\nMotivo de la consulta: {}",
                 req.agent, req.tool, req.subject, req.reason
             );
-            let options = vec![
+            let mut options = vec![
                 "Permitir una vez".to_string(),
-                "Permitir siempre en esta sesión".to_string(),
+                "Permitir siempre en esta sesión (solo esto mismo)".to_string(),
                 "Denegar".to_string(),
             ];
+            let can_switch = sandbox::mode().asks_every_command();
+            if can_switch {
+                options.push("Permitir y pasar a modo auto (desde ahora solo pregunta lo riesgoso)".to_string());
+            }
             let ans = tui_hud::request_clarification(&question, &options).await;
             if ans.starts_with("[MODO NO INTERACTIVO]") || ans.starts_with("[Aclaración cancelada") {
                 return Approval::Deny;
+            }
+            if can_switch && sandbox::wants_auto(&ans) {
+                sandbox::set_mode(PermissionMode::Auto);
+                tui_hud::push_notice(0, false, "🔐 Modo de permisos: `auto`");
+                return Approval::Allow;
             }
             sandbox::parse_approval_answer(&ans)
         }) as std::pin::Pin<Box<dyn std::future::Future<Output = Approval> + Send>>
@@ -460,6 +469,12 @@ fn handle_line_edit_key(
 
 /// Maneja teclas globales de navegación del viewport y `Ctrl+O` para expandir `<think>`.
 fn handle_global_nav_key(key: &KeyEvent, is_busy: bool) -> bool {
+    if key.code == KeyCode::BackTab {
+        let m = sandbox::mode().next();
+        sandbox::set_mode(m);
+        tui_hud::push_notice(0, false, &format!("🔐 Modo de permisos: `{}` — {}", m.label(), m.describe()));
+        return true;
+    }
     // Ctrl+O: alternar vista expandida de cadenas <think>
     if key.modifiers.contains(KeyModifiers::CONTROL)
         && matches!(key.code, KeyCode::Char('o') | KeyCode::Char('O'))
@@ -762,14 +777,15 @@ async fn handle_local_command(
         let arg = input.strip_prefix("/permissions").unwrap_or("").trim();
         if let Some(m) = PermissionMode::parse(arg) {
             sandbox::set_mode(m);
-            tui_hud::push_notice(0, false, &format!("🔐 Modo de permisos: `{}`", m.label()));
+            tui_hud::push_notice(0, false, &format!("🔐 Modo de permisos: `{}` — {}", m.label(), m.describe()));
         } else {
             tui_hud::push_notice(
                 0,
                 false,
                 &format!(
-                    "🔐 Modo actual: `{}`. Uso: `/permissions auto|ask|read_only|yolo`",
-                    sandbox::mode().label()
+                    "🔐 Modo actual: `{}` — {}. Cambia con Shift+Tab o `/permissions ask|auto|ask_all|read_only|yolo`",
+                    sandbox::mode().label(),
+                    sandbox::mode().describe()
                 ),
             );
         }
@@ -841,11 +857,12 @@ async fn execute_prompt_turn(
         );
         let args = json!({
             "target": target,
-            "viewport": "desktop",
+            "viewport": "",
             "prompt": prompt
         });
         tui_hud::set_activity("👁️ Ejecutando /vision...");
-        let out = tool_vision_inspect(&args, workspace, &config.server, None).await;
+        let fallback_model = config.agents.get("frontend_inspector").map(|a| a.model.as_str());
+        let out = tool_vision_inspect(&args, workspace, &config.server, &config.vision, fallback_model, None).await;
         restore_hud_idle(&ctx.mode);
         tui_hud::push_card("👁️", "VISION INSPECT", target, &out);
         return;
@@ -859,7 +876,7 @@ async fn execute_prompt_turn(
             json!({ "query": q, "max_chars": 4500 })
         };
         tui_hud::set_activity("🌐 Ejecutando /rag...");
-        let out = tool_web_rag(&args, &config.permissions.allowed_private_hosts).await;
+        let out = tool_web_rag(&args, &config.permissions.allowed_private_hosts, &config.web).await;
         restore_hud_idle(&ctx.mode);
         tui_hud::push_card("🌐", "WEB RAG", q, &out);
         return;
@@ -1183,6 +1200,7 @@ const DIRECT_MODEL_TOOLS: &[&str] = &[
     "bg_start",
     "bg_logs",
     "bg_kill",
+    "serve_folder",
     "update_plan",
     "git_rollback",
 ];
@@ -1219,7 +1237,7 @@ async fn run_direct_single_model_turn(
         ))]
     });
 
-    let user_msg = if let Some((matched, body)) = match_triggered_skills(workspace, input, 2) {
+    let user_msg = if let Some((matched, body)) = match_triggered_skills(workspace, input, 2, "") {
         tui_hud::push_notice(0, false, &format!("📚 skills (directo) · {}", matched.join(", ")));
         format!(
             "{}\n\n{}\n\nInstrucción del usuario:\n{}",
@@ -1272,14 +1290,14 @@ async fn run_direct_single_model_turn(
             if let Some(hint) = malformed_tool_call_hint(&resp.content, &allowed) {
                 malformed_retries += 1;
                 tui_hud::push_notice(0, true, &format!("⚠️ `{}`: tool call mal formada; pidiendo reintento.", model_id));
-                history.push(ChatMessage::assistant(&resp.content));
+                history.push(ChatMessage::assistant_turn(&resp, None));
                 history.push(ChatMessage::user(hint));
                 continue;
             }
         }
 
         if tool_calls.is_empty() {
-            history.push(ChatMessage::assistant(&resp.content));
+            history.push(ChatMessage::assistant_turn(&resp, None));
             tui_hud::set_activity(format!("Chat directo listo ({})", model_id));
             tui_hud::push_card(
                 "⚡",
@@ -1291,13 +1309,7 @@ async fn run_direct_single_model_turn(
             return;
         }
 
-        history.push(ChatMessage {
-            role: "assistant".to_string(),
-            content: if resp.content.is_empty() { None } else { Some(resp.content.clone()) },
-            tool_calls: Some(sanitize_tool_calls_for_storage(&tool_calls)),
-            tool_call_id: None,
-            name: None,
-        });
+        history.push(ChatMessage::assistant_turn(&resp, Some(sanitize_tool_calls_for_storage(&tool_calls))));
 
         let step_label = format!("paso {}/{}", step, DIRECT_MODEL_MAX_STEPS);
         for tc in &tool_calls {
@@ -1394,7 +1406,7 @@ NAVEGACIÓN, RAZONAMIENTO Y SESIÓN
   • /exit  (o /quit, Ctrl+D)    → Sale del TUI restaurando la terminal (detiene los procesos `bg_start` de la sesión)
 
 SEGURIDAD Y DESHACER
-  • /permissions [modo]         → auto (pregunta lo peligroso) · ask · read_only · yolo
+  • /permissions [modo]         → ask (pregunta cada comando) · auto (solo lo riesgoso) · ask_all · read_only · yolo. Shift+Tab alterna
   • /checkpoints                → Lista los checkpoints Git automáticos (antes de cada subagente)
   • /undo [ref]                 → Restaura el workspace al último checkpoint (o al indicado)
 
@@ -1404,7 +1416,7 @@ INSPECCIÓN Y HERRAMIENTAS
   • /skills                     → Lista las skills de carga perezosa (`skills/*/SKILL.md`)
   • /vision <url|html> [prompt] → Captura Headless Chrome + auditoría DOM + Visión multimodal
   • /rag <consulta|url>         → Búsqueda técnica multi-fuente (anti-CAPTCHA) o URL a Markdown";
-    tui_hud::push_card("📖", "GUÍA DE COMANDOS OPENED-AI", "v0.1", body);
+    tui_hud::push_card("📖", "GUÍA DE COMANDOS OPENED-AI", concat!("v", env!("CARGO_PKG_VERSION")), body);
 }
 
 #[cfg(test)]

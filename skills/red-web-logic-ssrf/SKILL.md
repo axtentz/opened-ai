@@ -2,14 +2,16 @@
 name: red-web-logic-ssrf
 description: Evaluación de lógica de negocio, IDOR, Path Traversal, subida de archivos, XSS DOM y SSRF en aplicaciones web.
 triggers:
-  - web
-  - api
   - idor
   - ssrf
   - xss
   - upload
-  - traversal
+  - subida de archivos
+  - path traversal
   - endpoint
+  - endpoints
+agents:
+  - security_auditor
 ---
 
 # 🕸️ Skill: Auditoría Avanzada Web App (IDOR, Lógica de Negocio, SSRF & DOM XSS)

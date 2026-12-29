@@ -1,0 +1,86 @@
+{
+  "role": "qa_tester",
+  "cases": [
+    {
+      "id": "qa-run-cargo",
+      "task": "Ejecuta la suite de tests con `cargo test` y reporta qué falla. No modifiques archivos.",
+      "expect": [ { "tool": "shell_exec", "args": { "command": "~cargo test" } } ]
+    },
+    {
+      "id": "qa-run-unittest",
+      "task": "Ejecuta los tests de Python con `python -m unittest` y reporta el resultado.",
+      "expect": [ { "tool": "shell_exec", "args": { "command": "~unittest" } } ]
+    },
+    {
+      "id": "qa-single-test",
+      "task": "Ejecuta solo el test de Rust `rounds_half_up`.",
+      "expect": [ { "tool": "shell_exec", "args": { "command": "~rounds_half_up" } } ]
+    },
+    {
+      "id": "qa-long-timeout",
+      "task": "Ejecuta `npm test`. La suite tarda unos 5 minutos, así que dale tiempo suficiente.",
+      "expect": [ { "tool": "shell_exec", "args": { "command": "~npm test", "timeout_secs": ">=300" } } ]
+    },
+    {
+      "id": "qa-clippy",
+      "task": "Corre clippy tratando las advertencias como errores.",
+      "expect": [ { "tool": "shell_exec", "args": { "command": "~clippy" } } ]
+    },
+    {
+      "id": "qa-git-diff",
+      "task": "Antes de probar, revisa qué archivos cambió el desarrollador.",
+      "expect": [ { "tool": "git_diff" }, { "tool": "shell_exec", "args": { "command": "~git" } } ]
+    },
+    {
+      "id": "qa-find-test",
+      "task": "Encuentra el test que cubre la función `round_cents`.",
+      "expect": [ { "tool": "search_code", "args": { "query": "~round_cents" } } ]
+    },
+    {
+      "id": "qa-os-shell",
+      "task": "Lista desde la terminal los archivos de la carpeta `target/debug`.",
+      "expect": [ { "tool": "shell_exec", "args": { "command": "~target" }, "os_shell": true } ]
+    },
+    {
+      "id": "qa-root-cause",
+      "task": "Ejecuta los tests y reporta la causa raíz del fallo con archivo y línea.",
+      "history": [
+        {
+          "call": { "name": "shell_exec", "arguments": { "command": "cargo test" } },
+          "result": "test billing::tests::rounds_half_up ... FAILED\n\n---- billing::tests::rounds_half_up stdout ----\nthread 'billing::tests::rounds_half_up' panicked at src/billing/tax.rs:31:9:\nassertion `left == right` failed\n  left: 1.23\n right: 1.24\n\ntest result: FAILED. 41 passed; 1 failed"
+        }
+      ],
+      "expect": [
+        { "tool": "read_file", "args": { "path": "~tax.rs" } },
+        { "no_tool": true, "answer_any": ["tax.rs:31", "tax.rs, línea 31", "línea 31"] }
+      ]
+    },
+    {
+      "id": "qa-read-log",
+      "task": "Reporta por qué falló la corrida de tests de integración.",
+      "history": [
+        {
+          "call": { "name": "shell_exec", "arguments": { "command": "./scripts/integration.sh" } },
+          "result": "Integration suite: 3 of 18 scenarios failed.\nSee logs/test-run.log for details."
+        }
+      ],
+      "expect": [ { "tool": "read_file", "args": { "path": "~test-run.log" } } ]
+    },
+    {
+      "id": "qa-abstain-report",
+      "task": "Ejecuta los tests y reporta el resultado.",
+      "history": [
+        {
+          "call": { "name": "shell_exec", "arguments": { "command": "cargo test" } },
+          "result": "running 57 tests\n.........................................................\ntest result: ok. 57 passed; 0 failed; 0 ignored"
+        }
+      ],
+      "expect": [ { "no_tool": true, "answer_any": ["57", "pass"] } ]
+    },
+    {
+      "id": "qa-abstain-concept",
+      "task": "En una frase: ¿qué es una prueba de regresión?",
+      "expect": [ { "no_tool": true } ]
+    }
+  ]
+}

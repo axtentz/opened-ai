@@ -5,7 +5,7 @@ use serde_json::Value;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::Duration;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -14,6 +14,25 @@ pub struct BgProcessRecord {
     pub pid: u32,
     pub command: String,
     pub log_file: String,
+    /// Hora de inicio del proceso según el SO: distingue el nuestro de otro que recicle su PID.
+    #[serde(default)]
+    pub started: u64,
+}
+
+fn process_start(pid: u32) -> Option<u64> {
+    let pid = sysinfo::Pid::from_u32(pid);
+    let mut sys = sysinfo::System::new().ok()?;
+    sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
+    sys.process(pid).map(|p| p.start_time())
+}
+
+/// Mata el proceso registrado solo si sigue siendo el mismo.
+fn kill_recorded(rec: &BgProcessRecord) -> bool {
+    let same = rec.started != 0 && process_start(rec.pid) == Some(rec.started);
+    if same {
+        kill_tree(rec.pid);
+    }
+    same
 }
 
 fn registry_path(workspace: &Path) -> PathBuf {
@@ -66,7 +85,7 @@ pub async fn tool_bg_start(args: &Value, workspace: &Path) -> String {
     // Si ya existe uno con el mismo nombre, se detiene antes de relanzar.
     let mut reg = load_registry(workspace);
     if let Some(prev) = reg.iter().find(|r| r.name == name) {
-        kill_tree(prev.pid);
+        kill_recorded(prev);
     }
 
     let logs_dir = workspace.join(".harness").join("bg_logs");
@@ -83,15 +102,7 @@ pub async fn tool_bg_start(args: &Value, workspace: &Path) -> String {
         Err(e) => return format!("[ERROR] No se pudo clonar el descriptor de log: {}", e),
     };
 
-    let mut command = if cfg!(windows) {
-        let mut c = Command::new("powershell");
-        c.args(["-NoProfile", "-NonInteractive", "-Command", cmd_str]);
-        c
-    } else {
-        let mut c = Command::new("sh");
-        c.args(["-c", cmd_str]);
-        c
-    };
+    let mut command = crate::tools::proc::std_shell_command(cmd_str);
     command
         .current_dir(workspace)
         .stdin(Stdio::null())
@@ -133,6 +144,7 @@ pub async fn tool_bg_start(args: &Value, workspace: &Path) -> String {
                 pid,
                 command: cmd_str.to_string(),
                 log_file: log_path.to_string_lossy().to_string(),
+                started: process_start(pid).unwrap_or(0),
             });
             save_registry(workspace, &reg);
 
@@ -211,9 +223,15 @@ pub fn tool_bg_kill(args: &Value, workspace: &Path) -> String {
         );
     };
 
-    kill_tree(rec.pid);
+    let killed = kill_recorded(&rec);
     reg.retain(|r| r.name != rec.name);
     save_registry(workspace, &reg);
+    if !killed {
+        return format!(
+            "[bg_kill] `{}` (PID {}) ya no estaba en ejecución; se quitó del registro.",
+            rec.name, rec.pid
+        );
+    }
     format!(
         "🛑 [bg_kill] Proceso `{}` (PID {}) finalizado.\nDetalle del sistema: árbol de procesos terminado",
         rec.name, rec.pid

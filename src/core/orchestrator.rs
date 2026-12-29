@@ -4,7 +4,8 @@ use crate::core::events::{self, AgentEvent};
 use crate::core::loop_guard::{extract_tolerant_tool_calls, malformed_tool_call_hint, MAX_MALFORMED_TOOL_RETRIES};
 use crate::core::runtime::{estimate_tokens, AgentRunner, LlmParams};
 use crate::core::sandbox;
-use crate::core::subagent::{compact_ephemeral_history, run_disposable_subagent};
+use crate::core::source_gate::SourceGate;
+use crate::core::subagent::{compact_ephemeral_history, run_subagent_with_sources};
 use crate::interfaces::tui_hud;
 use crate::tools::{fsutil, get_tools_schema, runtime_os_shell_hint};
 use anyhow::{Context, Result};
@@ -19,6 +20,8 @@ const SESSION_VERSION: u32 = 2;
 const STAGNATION_WARN_TURNS: usize = 5;
 const STAGNATION_HARD_STOP: usize = 10;
 const MAX_LENGTH_CONTINUATIONS: usize = 2;
+/// Encargos sin cambios, con el trabajo ya escrito, tras los que se pide contrastar con la petición y cerrar.
+const REVIEWS_BEFORE_CLOSING: usize = 3;
 
 /// Avisa una sola vez por proceso de que la caché KV del manager no funciona con este backend.
 /// El turno sigue sin ella: solo se pierde la reutilización del prefijo tras cada delegación.
@@ -41,6 +44,8 @@ pub struct OrchestratorSummary {
     pub manager_prompt_tokens: usize,
     pub total_ephemeral_tokens_saved: usize,
     pub subagents_invoked: usize,
+    /// `false` si se detuvo por divagación o por límite de iteraciones.
+    pub completed: bool,
 }
 
 fn d_version() -> u32 {
@@ -140,7 +145,7 @@ pub fn build_manager_system_prompt(config: &HarnessConfig, workspace: &Path) -> 
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .map(|s| {
-            let truncated: String = s.chars().take(1200).collect();
+            let truncated = memory_tail(&s, 1200);
             format!("\n[MEMORIA DEL PROYECTO (.harness/MEMORY.md)]:\n{}\n", truncated)
         })
         .unwrap_or_default()
@@ -154,6 +159,29 @@ pub fn build_manager_system_prompt(config: &HarnessConfig, workspace: &Path) -> 
         memory_block,
         subagent_roster
     )
+}
+
+/// Tools del manager con los subagentes que existen de verdad en esta configuración.
+fn manager_tools(config: &HarnessConfig, allowed: &[String]) -> Vec<serde_json::Value> {
+    let mut names: Vec<&str> = config.agents.keys().map(|k| k.as_str()).filter(|k| *k != "ti_manager").collect();
+    names.sort();
+    let mut tools = get_tools_schema(allowed);
+    for t in tools.iter_mut().filter(|t| t["function"]["name"] == "delegate_subagent") {
+        t["function"]["parameters"]["properties"]["agent_name"] =
+            serde_json::json!({ "type": "string", "enum": names, "description": "Subagente que hará la tarea" });
+    }
+    tools
+}
+
+/// Final de la memoria, por líneas completas: las notas nuevas se añaden abajo.
+fn memory_tail(text: &str, max_chars: usize) -> String {
+    let skip = text.chars().count().saturating_sub(max_chars);
+    if skip == 0 {
+        return text.to_string();
+    }
+    let tail: String = text.chars().skip(skip).collect();
+    let body = tail.split_once('\n').map_or(tail.as_str(), |(_, rest)| rest);
+    format!("[… notas anteriores omitidas; `project_memory` las muestra …]\n{}", body)
 }
 
 /// `(hechos, pendientes)` de `.harness/PLAN.md`.
@@ -242,14 +270,18 @@ pub async fn run_orchestrator_with_session(
     if session.messages.is_empty() {
         *session = OrchestratorSession::new(config, workspace);
     }
-    session
-        .messages
-        .push(ChatMessage::user(crate::core::agent_spec::manager_user_message(workspace, user_goal)));
+    let sources = SourceGate::from_request(workspace, user_goal).with_minutes(config.context_budget.max_minutes);
+    let mut goal_msg = crate::core::agent_spec::manager_user_message(workspace, user_goal);
+    if let Some(note) = sources.renamed_note() {
+        goal_msg.push_str(&format!("\n\n{}", note));
+    }
+    session.messages.push(ChatMessage::user(goal_msg));
 
     let mut runner = AgentRunner::new(client, config, workspace, "ti_manager", mgr_cfg.allowed_tools.clone(), 0);
+    runner.sources = Some(&sources);
     let params = LlmParams {
         model: &mgr_cfg.model,
-        tools: Some(get_tools_schema(&mgr_cfg.allowed_tools)),
+        tools: Some(manager_tools(config, &mgr_cfg.allowed_tools)),
         temperature: mgr_cfg.temperature,
         max_tokens: mgr_cfg.max_tokens,
         extra_body: mgr_cfg.effective_extra_body(),
@@ -263,6 +295,9 @@ pub async fn run_orchestrator_with_session(
     let mut continuations = 0usize;
     let mut malformed_retries = 0usize;
     let mut partial_answer = String::new();
+    let mut work_written = false;
+    let mut reviews = 0usize;
+    let mut closing = false;
 
     let unlimited = mgr_cfg.max_iterations == 0;
     let max_label = if unlimited { "∞".to_string() } else { mgr_cfg.max_iterations.to_string() };
@@ -281,6 +316,14 @@ pub async fn run_orchestrator_with_session(
         if !unlimited && step > mgr_cfg.max_iterations {
             break;
         }
+        if sources.time_is_up() && !closing {
+            closing = true;
+            tui_hud::push_notice(0, true, "⏱️ Tiempo casi agotado: el TI Manager cierra con un informe.");
+            session.messages.push(ChatMessage::user(format!(
+                "[TIEMPO AGOTADO]: no uses más herramientas ni delegues. Entrega AHORA el informe final (<250 palabras): qué quedó hecho y dónde, qué se comprobó de verdad, y qué falta o falla respecto a la petición: «{}»",
+                sources.request_excerpt()
+            )));
+        }
         let turn_tag = if unlimited { format!("{}", step) } else { format!("{}/{}", step, mgr_cfg.max_iterations) };
         tui_hud::set_activity(format!("👔 Pensando • Turno {}", turn_tag));
 
@@ -294,19 +337,23 @@ pub async fn run_orchestrator_with_session(
             tui_hud::push_thinking(0, &format!("TI Manager t{}", step), &resp.reasoning);
         }
 
-        let tool_calls = extract_tolerant_tool_calls(&resp.content, &resp.tool_calls, &mgr_cfg.allowed_tools);
+        let tool_calls = if closing {
+            Vec::new()
+        } else {
+            extract_tolerant_tool_calls(&resp.content, &resp.tool_calls, &mgr_cfg.allowed_tools)
+        };
 
         if tool_calls.is_empty() {
             if resp.finish_reason == "length" && continuations < MAX_LENGTH_CONTINUATIONS {
                 continuations += 1;
                 partial_answer.push_str(&resp.content);
-                session.messages.push(ChatMessage::assistant(&resp.content));
+                session.messages.push(ChatMessage::assistant_turn(&resp, None));
                 session.messages.push(ChatMessage::user(
                     "[SISTEMA]: tu respuesta se cortó por límite de tokens. Continúa exactamente donde quedaste.",
                 ));
                 continue;
             }
-            if malformed_retries < MAX_MALFORMED_TOOL_RETRIES {
+            if !closing && malformed_retries < MAX_MALFORMED_TOOL_RETRIES {
                 if let Some(hint) = malformed_tool_call_hint(&resp.content, &mgr_cfg.allowed_tools) {
                     malformed_retries += 1;
                     tui_hud::push_notice(
@@ -314,22 +361,32 @@ pub async fn run_orchestrator_with_session(
                         true,
                         &format!("⚠️ TI Manager: tool call mal formada; pidiendo reintento ({}/{}).", malformed_retries, MAX_MALFORMED_TOOL_RETRIES),
                     );
-                    session.messages.push(ChatMessage::assistant(&resp.content));
+                    session.messages.push(ChatMessage::assistant_turn(&resp, None));
                     session.messages.push(ChatMessage::user(hint));
                     continue;
                 }
             }
-            let final_text = format!("{}{}", partial_answer, resp.content);
-            session.messages.push(ChatMessage::assistant(&resp.content));
+            let mut final_text = format!("{}{}", partial_answer, resp.content);
+            if closing {
+                if final_text.trim().is_empty() || !resp.tool_calls.is_empty() {
+                    final_text.push_str(&format!(
+                        "\n{}\nRevisa `.harness/PLAN.md` para ver lo pendiente.",
+                        format_plan_progress_bar(workspace).unwrap_or_default()
+                    ));
+                }
+                final_text = format!("⏱️ Se agotó el tiempo ({} min); puede quedar trabajo pendiente.\n{}", config.context_budget.max_minutes, final_text.trim());
+            }
+            session.messages.push(ChatMessage::assistant_turn(&resp, None));
             session.save(workspace);
 
             tui_hud::sync_plan(workspace);
             tui_hud::set_activity("Esperando instrucción");
             tui_hud::push_group_footer(
                 0,
-                "✅",
+                if closing { "!" } else { "✅" },
                 &format!(
-                    "Completado · {} turnos · {:.1}s · {:.1} t/s · {} subagentes · +{} tk ahorrados",
+                    "{} · {} turnos · {:.1}s · {:.1} t/s · {} subagentes · +{} tk ahorrados",
+                    if closing { "Cerrado por tiempo" } else { "Completado" },
                     step,
                     t_mgr.elapsed().as_secs_f64(),
                     avg(&speed_samples),
@@ -343,20 +400,17 @@ pub async fn run_orchestrator_with_session(
                 manager_prompt_tokens,
                 total_ephemeral_tokens_saved,
                 subagents_invoked,
+                completed: !closing,
             });
         }
 
-        session.messages.push(ChatMessage {
-            role: "assistant".to_string(),
-            content: if resp.content.is_empty() { None } else { Some(resp.content.clone()) },
-            tool_calls: Some(sanitize_tool_calls_for_storage(&tool_calls)),
-            tool_call_id: None,
-            name: None,
-        });
+        session.messages.push(ChatMessage::assistant_turn(&resp, Some(sanitize_tool_calls_for_storage(&tool_calls))));
         // Guardar ya: si el proceso muere a mitad, `repair_tool_pairs` completa los resultados
         session.save(workspace);
 
         let mut made_concrete_progress = false;
+        let mut pending_escalation: Option<ChatMessage> = None;
+        let mut review_due = false;
 
         for tc in &tool_calls {
             let tool_name = tc.function.name.as_str();
@@ -413,13 +467,14 @@ pub async fn run_orchestrator_with_session(
                 });
                 let t_del = Instant::now();
 
-                let outcome = run_disposable_subagent(
+                let outcome = run_subagent_with_sources(
                     client,
                     config,
                     workspace,
                     &target_agent,
                     &task_brief,
                     context_hints.as_deref(),
+                    &sources,
                 )
                 .await;
 
@@ -440,8 +495,15 @@ pub async fn run_orchestrator_with_session(
                         if progress {
                             made_concrete_progress = true;
                         }
-                        // Un cambio de archivos invalida lecturas previas del manager
-                        runner.loop_guard.note_mutation();
+                        // Un cambio de archivos invalida lecturas previas del manager; sin cambios,
+                        // repetir el mismo encargo es un bucle
+                        if report.files_changed {
+                            runner.loop_guard.note_mutation();
+                            work_written = true;
+                        } else if work_written {
+                            reviews += 1;
+                            review_due = reviews % REVIEWS_BEFORE_CLOSING == 0;
+                        }
                         let preview: String = report.summary_deliverable.chars().take(260).collect();
                         (report.to_compact_prompt_block(), !progress, preview, progress)
                     }
@@ -482,9 +544,10 @@ pub async fn run_orchestrator_with_session(
                             ),
                         );
                         let user_choice = tui_hud::request_clarification(&question, &options).await;
-                        session.messages.push(ChatMessage::user(format!(
-                            "[ESCALACIÓN HUMANA TRAS {} FALLOS CONSECUTIVOS DE SUBAGENTE]: {}",
-                            consecutive_subagent_stalls, user_choice
+                        // Se añade tras el resto de resultados del turno, que deben ir seguidos
+                        pending_escalation = Some(ChatMessage::user(format!(
+                            "{} TRAS {} FALLOS CONSECUTIVOS DE SUBAGENTE]: {}",
+                            crate::core::subagent::ESCALATION_PREFIX, consecutive_subagent_stalls, user_choice
                         )));
                         consecutive_subagent_stalls = 0;
                     }
@@ -515,6 +578,16 @@ pub async fn run_orchestrator_with_session(
             session.messages.push(ChatMessage::tool_result(&tc.id, tool_name, out.text));
         }
 
+        session.messages.extend(pending_escalation);
+        if review_due {
+            tui_hud::push_notice(0, false, &format!("🎯 {} revisiones: contrastando con la petición original.", reviews));
+            session.messages.push(ChatMessage::user(format!(
+                "[CONTROL DE CIERRE]: van {} revisiones desde que hay trabajo escrito. Vuelve a la petición original: «{}». Si falta algún requisito suyo o hay un fallo comprobado, delega SOLO ese arreglo. Si quedan hitos sin empezar, sigue con ellos. Si no, no pidas más revisiones ni mejoras no solicitadas: entrega el informe final, diciendo qué se comprobó y qué no.",
+                reviews,
+                sources.request_excerpt()
+            )));
+        }
+
         if made_concrete_progress {
             turns_since_progress = 0;
         } else {
@@ -538,6 +611,7 @@ pub async fn run_orchestrator_with_session(
                     manager_prompt_tokens,
                     total_ephemeral_tokens_saved,
                     subagents_invoked,
+                    completed: false,
                 });
             } else if turns_since_progress % STAGNATION_WARN_TURNS == 0 {
                 tui_hud::push_notice(
@@ -587,12 +661,21 @@ pub async fn run_orchestrator_with_session(
         manager_prompt_tokens,
         total_ephemeral_tokens_saved,
         subagents_invoked,
+        completed: false,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manager_sees_the_newest_memory_notes() {
+        let notes: Vec<String> = (0..200).map(|i| format!("- nota {}", i)).collect();
+        let t = memory_tail(&notes.join("\n"), 1200);
+        assert!(t.ends_with("- nota 199") && !t.contains("- nota 0\n") && t.chars().count() < 1300);
+        assert_eq!(memory_tail("corta", 1200), "corta");
+    }
 
     #[test]
     fn manager_prompt_keeps_original_full_roster() {

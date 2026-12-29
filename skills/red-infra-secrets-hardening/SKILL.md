@@ -2,15 +2,16 @@
 name: red-infra-secrets-hardening
 description: Auditoría de infraestructura, contenedores Docker, proxies inversos (Caddy/Nginx), permisos y fuga de secretos.
 triggers:
-  - infra
   - docker
   - caddy
   - nginx
-  - env
-  - secret
-  - port
   - systemd
-  - servicio
+  - secretos
+  - secrets
+  - hardening
+  - infraestructura
+agents:
+  - security_auditor
 ---
 
 # 🏰 Skill: Auditoría de Infraestructura, Contenedores y Fuga de Secretos

@@ -11,13 +11,13 @@ triggers:
 # 🦀 Skill: Rust Clean Architecture & High-Performance Systems
 
 ## 1. Principios de Diseño Hexagonal (Ports & Adapters)
-- **Dominio Puro (`src/core/`):** Sin dependencias directas de frameworks de UI o protocolos externos.
-- **Adaptadores de Entrada (`src/interfaces/`):** TUI (`ratatui`), MCP (`stdio` JSON-RPC), ACP y HTTP delegan toda la lógica al Core.
-- **Herramientas Desacopladas (`src/tools/`):** Cada herramienta recibe argumentos tipados/JSON y un `&Path` de workspace explícito.
+- **Dominio Puro (p. ej. `src/core/`):** Sin dependencias directas de frameworks de UI o protocolos externos.
+- **Adaptadores de Entrada (p. ej. `src/interfaces/`):** CLI, TUI, HTTP o RPC delegan toda la lógica al dominio.
+- **Adaptadores de Salida:** base de datos, red y disco detrás de traits; respeta la estructura que ya tenga el proyecto antes de proponer otra.
 
 ## 2. Reglas de Rendimiento y Memoria
 - Evitar clonaciones innecesarias de buffers grandes: preferir `&str` y `&[u8]`.
-- Para clientes HTTP asíncronos usar `reqwest` con `rustls-tls` para compilación estática limpia en Windows (`x86_64-pc-windows-gnu`) y Linux.
+- Para clientes HTTP asíncronos usar `reqwest` con `rustls-tls`.
 - Validar siempre sintaxis post-edición antes de concluir una tarea.
 
 ## 3. Manejo de Errores

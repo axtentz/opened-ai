@@ -1,7 +1,10 @@
 pub mod bg_process;
+pub mod cdp;
 pub mod diagnostics;
 pub mod fsutil;
+pub mod mcp_client;
 pub mod proc;
+pub mod static_server;
 pub mod vision_cdp;
 pub mod web_rag;
 
@@ -36,6 +39,7 @@ pub const ALL_TOOLS: &[&str] = &[
     "bg_start",
     "bg_logs",
     "bg_kill",
+    "serve_folder",
     "list_skills",
     "load_skill",
     "web_rag",
@@ -322,6 +326,20 @@ pub fn get_tools_schema(allowed_tools: &[String]) -> Vec<Value> {
                     }
                 }
             }),
+            "serve_folder" => json!({
+                "type": "function",
+                "function": {
+                    "name": "serve_folder",
+                    "description": "Sirve una carpeta (o un HTML) del workspace por HTTP y devuelve su URL local, lista para abrir en el navegador. Úsala para páginas estáticas en vez de montar un servidor.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string", "description": "Carpeta o archivo HTML, relativo al workspace" }
+                        },
+                        "required": ["path"]
+                    }
+                }
+            }),
             "bg_logs" => json!({
                 "type": "function",
                 "function": {
@@ -371,7 +389,7 @@ pub fn get_tools_schema(allowed_tools: &[String]) -> Vec<Value> {
                     "parameters": {
                         "type": "object",
                         "properties": {
-                            "skill_name": { "type": "string", "description": "Nombre de la skill a cargar (ej. rust-clean-arch, owasp-deep-audit, frontend-responsive-ui, homelab-moe-tuning)" }
+                            "skill_name": { "type": "string", "description": "Nombre de la skill a cargar (ej. rust-clean-arch, owasp-deep-audit, frontend-responsive-ui)" }
                         },
                         "required": ["skill_name"]
                     }
@@ -381,12 +399,13 @@ pub fn get_tools_schema(allowed_tools: &[String]) -> Vec<Value> {
                 "type": "function",
                 "function": {
                     "name": "web_rag",
-                    "description": "Realiza búsquedas técnicas en la web (DuckDuckGo HTML) o extrae documentación limpia en Markdown desde una URL.",
+                    "description": "Busca en la web (`query`) o lee una página como Markdown (`url`), con sus enlaces para seguir navegando.",
                     "parameters": {
                         "type": "object",
                         "properties": {
                             "query": { "type": "string", "description": "Consulta técnica a buscar en la web" },
                             "url": { "type": "string", "description": "URL directa opcional para extraer su documentación en Markdown" },
+                            "page": { "type": "integer", "description": "Con `url`: parte de la página a leer si es larga (default 1)" },
                             "max_chars": { "type": "integer", "description": "Límite máximo de caracteres (default 5000)" }
                         }
                     }
@@ -396,14 +415,13 @@ pub fn get_tools_schema(allowed_tools: &[String]) -> Vec<Value> {
                 "type": "function",
                 "function": {
                     "name": "vision_inspect",
-                    "description": "Captura pantallas multi-viewport (mobile, tablet, desktop) de una URL o archivo .html con Chrome/Edge Headless (o lee una imagen .png/.jpg) y ejecuta análisis visual multimodal + telemetría DOM.",
+                    "description": "Abre una URL o archivo .html en un navegador headless con el viewport emulado, MIDE la página (scroll horizontal, elementos desbordados, contraste WCAG, anclas rotas, errores de consola), guarda la captura y, si hay modelo multimodal, añade un dictamen visual. Si devuelve `[ERROR vision_inspect: SIN ANÁLISIS VISUAL]`, ningún modelo vio la imagen: usa solo las mediciones. También acepta una imagen .png/.jpg existente.",
                     "parameters": {
                         "type": "object",
                         "properties": {
                             "target": { "type": "string", "description": "URL (http://...), ruta a archivo .html local o ruta a imagen .png/.jpg" },
-                            "viewport": { "type": "string", "description": "Viewport de captura: desktop (1440x900), tablet (768x1024) o mobile (375x812)" },
-                            "prompt": { "type": "string", "description": "Pregunta o aspecto visual específico a inspeccionar" },
-                            "vision_model": { "type": "string", "description": "Modelo con proyector mmproj en llama-swap (default: qwen36-uncensored)" }
+                            "viewport": { "type": "string", "description": "Viewport configurado (por defecto: mobile 375x812, tablet 768x1024, desktop 1440x900) o dimensiones ANCHOxALTO, p. ej. 390x844" },
+                            "prompt": { "type": "string", "description": "Pregunta o aspecto visual específico a inspeccionar" }
                         },
                         "required": ["target"]
                     }
@@ -589,7 +607,7 @@ pub async fn execute_tool(ctx: &ToolCtx<'_>, tool_name: &str, raw_args: &str) ->
                 return ToolOutput::err("[ERROR]: Falta 'command'");
             };
             if let Err(e) =
-                sandbox::enforce(sandbox::classify_command(cmd_str), ctx.approval("shell_exec", cmd_str)).await
+                sandbox::enforce(sandbox::classify_command(cmd_str, ctx.workspace), ctx.approval("shell_exec", cmd_str)).await
             {
                 return ToolOutput::err(e);
             }
@@ -617,7 +635,7 @@ pub async fn execute_tool(ctx: &ToolCtx<'_>, tool_name: &str, raw_args: &str) ->
                     ToolOutput {
                         text: compact_log_output(&combined, max_chars),
                         ok: o.code == Some(0),
-                        mutated: true,
+                        mutated: o.code == Some(0),
                     }
                 }
                 Err(e) => ToolOutput::err(format!("[ERROR ejecutando comando]: {}", e)),
@@ -627,13 +645,13 @@ pub async fn execute_tool(ctx: &ToolCtx<'_>, tool_name: &str, raw_args: &str) ->
             let label = args["label"].as_str().unwrap_or("manual-checkpoint");
             match checkpoint::create_git_checkpoint(ctx.workspace, label).await {
                 Some(ck) => ToolOutput::ok(format!("[OK] Git Checkpoint creado: {}", ck.commit)),
-                None => ToolOutput::ok("[INFO] No se creó checkpoint (no es un repo git o sin commits)"),
+                None => ToolOutput::err("[ERROR git_checkpoint]: no se creó (no es un repo Git, o Git devolvió un error)"),
             }
         }
         "git_rollback" => {
             let target = args["checkpoint"].as_str();
             if let Err(e) = sandbox::enforce(
-                sandbox::classify_write(),
+                sandbox::classify_action(),
                 ctx.approval("git_rollback", target.unwrap_or("último checkpoint")),
             )
             .await
@@ -650,11 +668,13 @@ pub async fn execute_tool(ctx: &ToolCtx<'_>, tool_name: &str, raw_args: &str) ->
                 }
             }
             let t = Duration::from_secs(30);
-            let status = proc::run_args("git", &["status", "--short", "--untracked-files=all", "--", "."], ctx.workspace, t)
-                .await
-                .map(|o| o.stdout)
-                .unwrap_or_default();
-            let mut diff_args = vec!["diff", "--"];
+            let status_args = ["-c", "core.quotePath=false", "status", "--short", "--untracked-files=all", "--", "."];
+            let status = match proc::run_args("git", &status_args, ctx.workspace, t).await {
+                Ok(o) if o.code == Some(0) => o.stdout,
+                Ok(o) => return ToolOutput::err(format!("[ERROR git_diff]: {}", o.stderr.trim())),
+                Err(e) => return ToolOutput::err(format!("[ERROR git_diff]: no se pudo ejecutar git: {}", e)),
+            };
+            let mut diff_args = vec!["-c", "core.quotePath=false", "diff", "--"];
             diff_args.push(if file_filter.is_empty() { "." } else { file_filter.as_str() });
             let diff = proc::run_args("git", &diff_args, ctx.workspace, t)
                 .await
@@ -670,11 +690,14 @@ pub async fn execute_tool(ctx: &ToolCtx<'_>, tool_name: &str, raw_args: &str) ->
         "bg_start" => {
             let cmd_str = args["command"].as_str().unwrap_or("");
             if let Err(e) =
-                sandbox::enforce(sandbox::classify_command(cmd_str), ctx.approval("bg_start", cmd_str)).await
+                sandbox::enforce(sandbox::classify_command(cmd_str, ctx.workspace), ctx.approval("bg_start", cmd_str)).await
             {
                 return ToolOutput::err(e);
             }
             ToolOutput::from_text(bg_process::tool_bg_start(&args, ctx.workspace).await).mutated()
+        }
+        "serve_folder" => {
+            ToolOutput::from_text(static_server::tool_serve_folder(args["path"].as_str().unwrap_or("."), ctx.workspace).await)
         }
         "bg_logs" => ToolOutput::from_text(bg_process::tool_bg_logs(&args, ctx.workspace)),
         "bg_kill" => ToolOutput::from_text(bg_process::tool_bg_kill(&args, ctx.workspace)),
@@ -684,12 +707,20 @@ pub async fn execute_tool(ctx: &ToolCtx<'_>, tool_name: &str, raw_args: &str) ->
             ToolOutput::from_text(load_skill_body(ctx.workspace, skill_name))
         }
         "web_rag" => ToolOutput::from_text(
-            web_rag::tool_web_rag(&args, &ctx.config.permissions.allowed_private_hosts).await,
+            web_rag::tool_web_rag(&args, &ctx.config.permissions.allowed_private_hosts, &ctx.config.web).await,
         ),
         "vision_inspect" => {
             let extra = ctx.extra_read();
             ToolOutput::from_text(
-                vision_cdp::tool_vision_inspect(&args, ctx.workspace, &ctx.config.server, Some(&extra)).await,
+                vision_cdp::tool_vision_inspect(
+                    &args,
+                    ctx.workspace,
+                    &ctx.config.server,
+                    &ctx.config.vision,
+                    ctx.config.agents.get(ctx.agent).map(|a| a.model.as_str()),
+                    Some(&extra),
+                )
+                .await,
             )
         }
         "project_memory" => ToolOutput::from_text(handle_project_memory(ctx.workspace, &args)),

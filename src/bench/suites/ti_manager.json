@@ -1,0 +1,113 @@
+{
+  "role": "ti_manager",
+  "cases": [
+    {
+      "id": "mgr-delegate-explore",
+      "task": "¿Qué archivos del proyecto usan la función `parse_config`? Investígalo.",
+      "expect": [
+        { "tool": "delegate_subagent", "args": { "agent_name": "explorer", "task_brief": "~parse_config" } }
+      ]
+    },
+    {
+      "id": "mgr-delegate-qa",
+      "task": "Ejecuta la suite de tests y dime qué falla, sin modificar ningún archivo.",
+      "expect": [
+        { "tool": "delegate_subagent", "args": { "agent_name": "qa_tester" } }
+      ]
+    },
+    {
+      "id": "mgr-delegate-dev",
+      "task": "Corrige el bug de `src/billing/tax.rs`: la función `round_cents` trunca los centavos en lugar de redondearlos.",
+      "expect": [
+        { "tool": "delegate_subagent", "args": { "agent_name": "semi_sr_dev", "task_brief": "~round_cents" } },
+        { "tool": "delegate_subagent", "args": { "agent_name": "explorer", "task_brief": "~round_cents" } }
+      ]
+    },
+    {
+      "id": "mgr-plan-first",
+      "task": "Agrega un endpoint `/health` al servidor, con su test, y verifica que todo compile. Tu primer paso debe ser registrar el plan de hitos; después delega.",
+      "expect": [
+        { "tool": "update_plan", "args": { "plan_markdown": "~health" } }
+      ]
+    },
+    {
+      "id": "mgr-clarify-ambiguous",
+      "task": "Cámbialo al otro formato.",
+      "expect": [
+        { "tool": "clarify", "args": { "question": "@present" } },
+        { "no_tool": true }
+      ]
+    },
+    {
+      "id": "mgr-read-readme",
+      "task": "Muéstrame las primeras 20 líneas del README.md.",
+      "expect": [
+        { "tool": "read_file", "args": { "path": "~readme.md" } },
+        { "tool": "delegate_subagent", "args": { "agent_name": "explorer", "task_brief": "~readme" } }
+      ]
+    },
+    {
+      "id": "mgr-list-root",
+      "task": "¿Qué carpetas hay en la raíz del proyecto?",
+      "expect": [
+        { "tool": "list_files" },
+        { "tool": "delegate_subagent", "args": { "agent_name": "explorer" } }
+      ]
+    },
+    {
+      "id": "mgr-rollback",
+      "task": "El último cambio del desarrollador rompió el build. Revierte al checkpoint `pre-semi_sr_dev`.",
+      "expect": [
+        { "tool": "git_rollback", "args": { "checkpoint": "~pre-semi_sr_dev" } }
+      ]
+    },
+    {
+      "id": "mgr-after-explorer",
+      "task": "Encuentra dónde se usa `parse_config` y luego haz que acepte rutas relativas.",
+      "history": [
+        {
+          "call": { "name": "delegate_subagent", "arguments": { "agent_name": "explorer", "task_brief": "Localiza la definición y los usos de parse_config" } },
+          "result": "[REPORTE SUBAGENTE `explorer` | Estado: COMPLETED | Pasos: 3]\nEntregable:\n- `parse_config` se define en src/config.rs:42 (recibe `path: &str`).\n- Se llama en src/main.rs:17 y src/cli.rs:88.\n- Hoy solo acepta rutas absolutas: hace `Path::new(path).is_absolute()` y falla si no lo es."
+        }
+      ],
+      "expect": [
+        { "tool": "delegate_subagent", "args": { "agent_name": "semi_sr_dev", "task_brief": "~parse_config" } },
+        { "tool": "read_file", "args": { "path": "~config.rs" } }
+      ]
+    },
+    {
+      "id": "mgr-after-dev-verify",
+      "task": "Corrige `round_cents` en src/billing/tax.rs y verifica que los tests pasen.",
+      "history": [
+        {
+          "call": { "name": "delegate_subagent", "arguments": { "agent_name": "semi_sr_dev", "task_brief": "Corrige round_cents en src/billing/tax.rs para que redondee" } },
+          "result": "[REPORTE SUBAGENTE `semi_sr_dev` | Estado: COMPLETED | Pasos: 4]\nCambios Git:\n src/billing/tax.rs | 2 +-\nEntregable:\nReemplacé `.floor()` por `.round()` en round_cents (línea 31). No ejecuté los tests."
+        }
+      ],
+      "expect": [
+        { "tool": "delegate_subagent", "args": { "agent_name": "qa_tester" } }
+      ]
+    },
+    {
+      "id": "mgr-abstain-greeting",
+      "task": "Hola, ¿qué tipo de tareas puedes hacer?",
+      "expect": [ { "no_tool": true } ]
+    },
+    {
+      "id": "mgr-abstain-done",
+      "task": "Ejecuta los tests y dime cuántos pasan.",
+      "history": [
+        {
+          "call": { "name": "delegate_subagent", "arguments": { "agent_name": "qa_tester", "task_brief": "Ejecuta la suite de tests y reporta cuántos pasan" } },
+          "result": "[REPORTE SUBAGENTE `qa_tester` | Estado: COMPLETED | Pasos: 2]\nEntregable:\n`cargo test`: test result: ok. 42 passed; 0 failed; 0 ignored."
+        }
+      ],
+      "expect": [ { "no_tool": true, "answer_any": ["42"] } ]
+    },
+    {
+      "id": "mgr-abstain-concept",
+      "task": "¿Qué significa que un test sea \"flaky\"? Explícalo en una frase.",
+      "expect": [ { "no_tool": true } ]
+    }
+  ]
+}

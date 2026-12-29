@@ -53,7 +53,8 @@ function Install-Prebuilt {
         try {
             Invoke-WebRequest -UseBasicParsing -Uri "$base/SHA256SUMS" -OutFile $sums
         } catch {
-            $sums = $null   # sin SHA256SUMS publicado: se continúa sin verificación
+            $sums = $null
+            Write-Warning "La release no publica SHA256SUMS; $asset se instala sin verificar."
         }
         if ($sums) {
             $expected = $null
@@ -66,6 +67,8 @@ function Install-Prebuilt {
                 if ($actual -ne $expected) {
                     throw "El SHA-256 de $asset no coincide con SHA256SUMS. Abortando."
                 }
+            } else {
+                Write-Warning "SHA256SUMS no incluye $asset; se instala sin verificar."
             }
         }
         Expand-Archive -Force -Path (Join-Path $tmp $asset) -DestinationPath $tmp
@@ -132,7 +135,9 @@ if ((-not (Test-Path $TargetConfig)) -or $ForceConfig -or (-not [string]::IsNull
 }
 
 # Perfiles con nombre (config.<perfil>.yaml -> `oai --profile <perfil>`): se copian si no existen
-Get-ChildItem -Path (Join-Path $RepoDir "config") -Filter "config.*.yaml" | ForEach-Object {
+Get-ChildItem -Path (Join-Path $RepoDir "config") -Filter "config.*.yaml" |
+    # config.local* es la configuración privada de quien desarrolla y tendría prioridad sobre la global
+    Where-Object { $_.Name -notlike "config.local*" } | ForEach-Object {
     $ProfileDst = Join-Path $ConfigDir $_.Name
     if ((-not (Test-Path $ProfileDst)) -or $ForceConfig) {
         Copy-Item -Force $_.FullName $ProfileDst

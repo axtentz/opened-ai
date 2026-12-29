@@ -1,0 +1,20 @@
+use_default_settings: true
+server:
+  secret_key: "cambia-esto-por-un-texto-largo-y-aleatorio"
+  limiter: false      # uso personal en 127.0.0.1
+  image_proxy: false
+search:
+  safe_search: 0
+  formats:            # sin `json`, SearXNG responde 403 a oai
+    - html
+    - json
+outgoing:
+  request_timeout: 6.0      # con los 3 s de fábrica, la primera búsqueda suele fallar
+  max_request_timeout: 10.0
+engines:                    # de fábrica solo hay dos buscadores generales activos
+  - name: yahoo
+    disabled: false
+  - name: mwmbl
+    disabled: false
+# Wikipedia, Wikidata y OpenStreetMap solo se activan si defines un contacto, que se envía a esos
+# servicios: general.contact_url (o la variable SEARXNG_CONTACT_URL).

@@ -2,13 +2,19 @@
 name: sdlc-code-review
 description: Auditoría técnica de diffs, simplificación de código, detección de duplicación y checklist SDLC antes de cerrar tareas.
 triggers:
-  - review
   - code review
+  - revisión de código
+  - revision de codigo
   - refactor
   - refactorizar
   - simplify
   - duplicado
+  - deuda técnica
   - deuda tecnica
+agents:
+  - semi_sr_dev
+  - qa_tester
+  - software_architect
 ---
 
 # 🔍 Skill: SDLC Code Review & Simplificación

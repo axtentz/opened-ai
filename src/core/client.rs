@@ -56,9 +56,90 @@ pub struct ChatMessage {
     pub tool_call_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// Razonamiento con el que el modelo llegó a este mensaje. Se le devuelve mientras dura el
+    /// turno para que no pierda el hilo entre herramientas (ver `ReasoningWire`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_content: Option<String>,
+}
+
+/// Cómo devolver el razonamiento a cada modelo: igual que lo emitió. Un modelo que no razona no
+/// recibe nada, y si el servidor lo rechaza se deja de enviar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReasoningWire {
+    /// `reasoning_content` (llama.cpp, DeepSeek, Qwen, GLM, Kimi…).
+    Content,
+    /// `reasoning` (Ollama, vLLM reciente, OpenRouter).
+    Short,
+    /// `<think>…</think>` dentro de `content`: el servidor no separa el razonamiento.
+    Inline,
+    Rejected,
+}
+
+/// Petición escrita por el usuario (o encargo del manager), no un aviso `[…]` del harness.
+pub fn is_user_request(m: &ChatMessage) -> bool {
+    m.role == "user" && !m.content.as_deref().unwrap_or("").starts_with('[')
+}
+
+/// Une mensajes `user` consecutivos (petición + aviso del harness, memoria compactada…): muchas
+/// plantillas (Gemma, Mistral…) exigen que los roles se alternen y fallan si no.
+fn merge_consecutive_users(messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
+    let mut out: Vec<ChatMessage> = Vec::with_capacity(messages.len());
+    for m in messages {
+        match (out.last_mut(), &m.content) {
+            (Some(prev), Some(text)) if prev.role == "user" && m.role == "user" => {
+                let joined = prev.content.get_or_insert_with(String::new);
+                joined.push_str("\n\n");
+                joined.push_str(text);
+            }
+            _ => out.push(m),
+        }
+    }
+    out
+}
+
+/// Quita el razonamiento de los turnos ya cerrados. El turno actual empieza en el último mensaje
+/// del usuario; los avisos que inyecta el harness (`[…]`) no abren turno.
+pub fn drop_past_reasoning(messages: &mut [ChatMessage]) {
+    let turn_start = messages
+        .iter()
+        .rposition(is_user_request)
+        .unwrap_or(0);
+    for m in &mut messages[..turn_start] {
+        m.reasoning_content = None;
+    }
+}
+
+fn apply_reasoning_wire(messages: &mut [Value], wire: ReasoningWire) {
+    for m in messages.iter_mut().filter_map(Value::as_object_mut) {
+        let Some(r) = m.remove("reasoning_content") else { continue };
+        match wire {
+            ReasoningWire::Content => {
+                m.insert("reasoning_content".into(), r);
+            }
+            ReasoningWire::Short => {
+                m.insert("reasoning".into(), r);
+            }
+            ReasoningWire::Inline => {
+                let content = m.get("content").and_then(Value::as_str).unwrap_or("");
+                let full = format!("<think>\n{}\n</think>\n\n{}", r.as_str().unwrap_or("").trim(), content);
+                m.insert("content".into(), Value::String(full));
+            }
+            ReasoningWire::Rejected => {}
+        }
+    }
 }
 
 impl ChatMessage {
+    /// Turno del asistente tal como hay que guardarlo en el historial.
+    pub fn assistant_turn(resp: &LlmResponse, tool_calls: Option<Vec<ToolCall>>) -> Self {
+        Self {
+            content: (tool_calls.is_none() || !resp.content.is_empty()).then(|| resp.content.clone()),
+            tool_calls,
+            reasoning_content: Some(resp.reasoning.trim()).filter(|r| !r.is_empty()).map(str::to_string),
+            ..Self::assistant("")
+        }
+    }
+
     pub fn system(content: impl Into<String>) -> Self {
         Self {
             role: "system".to_string(),
@@ -66,6 +147,7 @@ impl ChatMessage {
             tool_calls: None,
             tool_call_id: None,
             name: None,
+            reasoning_content: None,
         }
     }
 
@@ -76,6 +158,7 @@ impl ChatMessage {
             tool_calls: None,
             tool_call_id: None,
             name: None,
+            reasoning_content: None,
         }
     }
 
@@ -86,6 +169,7 @@ impl ChatMessage {
             tool_calls: None,
             tool_call_id: None,
             name: None,
+            reasoning_content: None,
         }
     }
 
@@ -96,6 +180,7 @@ impl ChatMessage {
             tool_calls: None,
             tool_call_id: Some(call_id.into()),
             name: Some(tool_name.into()),
+            reasoning_content: None,
         }
     }
 }
@@ -188,6 +273,7 @@ pub struct LlamaClient {
     cfg: ServerConfig,
     think_regex: Regex,
     n_ctx_cache: Mutex<HashMap<String, Option<usize>>>,
+    reasoning_wire: Mutex<HashMap<String, ReasoningWire>>,
 }
 
 impl LlamaClient {
@@ -203,6 +289,7 @@ impl LlamaClient {
             cfg,
             think_regex,
             n_ctx_cache: Mutex::new(HashMap::new()),
+            reasoning_wire: Mutex::new(HashMap::new()),
         })
     }
 
@@ -254,17 +341,43 @@ impl LlamaClient {
         collected.join("\n")
     }
 
+    /// Razonamiento de la respuesta, venga en el campo que venga; anota el formato del modelo.
+    fn pick_reasoning(&self, model: &str, content: String, short: String, raw: &str) -> String {
+        let (wire, text) = if !content.trim().is_empty() {
+            (ReasoningWire::Content, content)
+        } else if !short.trim().is_empty() {
+            (ReasoningWire::Short, short)
+        } else {
+            (ReasoningWire::Inline, self.extract_inline_thinking(raw))
+        };
+        if !text.trim().is_empty() {
+            self.set_wire(model, wire);
+        }
+        text
+    }
+
     /// Envía una petición de chat con Streaming SSE (`stream: true`) con:
     /// - reintentos con backoff ante errores transitorios (conexión, 429, 5xx del hot-swap),
     /// - timeout hasta el primer chunk (`timeout_seconds`) y de inactividad entre chunks,
     /// - error tipado [`ContextOverflow`] cuando el prompt excede `n_ctx`.
     pub async fn chat(&self, req: ChatRequest<'_>) -> Result<LlmResponse> {
-        let clean_messages = self.sanitize_history(req.messages, req.strip_thinking);
+        let mut clean_messages = self.sanitize_history(req.messages, req.strip_thinking);
+        if req.strip_thinking {
+            drop_past_reasoning(&mut clean_messages);
+        }
+        let clean_messages = merge_consecutive_users(clean_messages);
+        let has_reasoning = clean_messages.iter().any(|m| m.reasoning_content.is_some());
+        let wire = self.wire_for(req.model);
+        let wire_messages = |w: ReasoningWire| -> Result<Value> {
+            let mut v: Vec<Value> = clean_messages.iter().map(serde_json::to_value).collect::<std::result::Result<_, _>>()?;
+            apply_reasoning_wire(&mut v, w);
+            Ok(Value::Array(v))
+        };
         let url = format!("{}/chat/completions", self.cfg.base_url.trim_end_matches('/'));
 
         let mut payload = json!({
             "model": req.model,
-            "messages": clean_messages,
+            "messages": wire_messages(wire)?,
             "temperature": req.temperature,
             "max_tokens": req.max_tokens,
             "top_p": 0.9,
@@ -283,6 +396,36 @@ impl LlamaClient {
             }
         }
 
+        match self.chat_with_retries(&url, &payload, req.model).await {
+            // Hay APIs que no admiten razonamiento en el historial: se reintenta sin él y, si era
+            // esa la causa, no se vuelve a enviar a ese modelo.
+            Err(e) if has_reasoning && wire != ReasoningWire::Rejected && e.downcast_ref::<BadRequest>().is_some() => {
+                payload["messages"] = wire_messages(ReasoningWire::Rejected)?;
+                match self.chat_with_retries(&url, &payload, req.model).await {
+                    Ok(r) => {
+                        self.set_wire(req.model, ReasoningWire::Rejected);
+                        Ok(r)
+                    }
+                    Err(_) => Err(e),
+                }
+            }
+            other => other,
+        }
+    }
+
+    fn wire_for(&self, model: &str) -> ReasoningWire {
+        self.reasoning_wire.lock().unwrap().get(model).copied().unwrap_or(ReasoningWire::Content)
+    }
+
+    /// Recuerda el formato del modelo. Un rechazo es definitivo durante el proceso.
+    fn set_wire(&self, model: &str, wire: ReasoningWire) {
+        let mut map = self.reasoning_wire.lock().unwrap();
+        if map.get(model) != Some(&ReasoningWire::Rejected) {
+            map.insert(model.to_string(), wire);
+        }
+    }
+
+    async fn chat_with_retries(&self, url: &str, payload: &Value, model: &str) -> Result<LlmResponse> {
         let attempts = self.cfg.max_retries.max(1);
         let mut last_err: Option<anyhow::Error> = None;
         for attempt in 0..attempts {
@@ -296,7 +439,7 @@ impl LlamaClient {
                 ));
                 tokio::time::sleep(wait).await;
             }
-            match self.chat_once(&url, &payload).await {
+            match self.chat_once(url, payload, model).await {
                 Ok(r) => return Ok(r),
                 Err(e) => {
                     if e.downcast_ref::<Transient>().is_none() {
@@ -309,7 +452,7 @@ impl LlamaClient {
         Err(last_err.unwrap_or_else(|| anyhow::anyhow!("fallo desconocido llamando a {}", url)))
     }
 
-    async fn chat_once(&self, url: &str, payload: &Value) -> Result<LlmResponse> {
+    async fn chat_once(&self, url: &str, payload: &Value, model: &str) -> Result<LlmResponse> {
         let t0 = Instant::now();
         let builder = self.authed(self.http.post(url)).json(payload);
         let first_timeout = Duration::from_secs(self.cfg.timeout_seconds.max(5));
@@ -344,13 +487,17 @@ impl LlamaClient {
             if code == 429 || code == 408 || (500..=504).contains(&code) {
                 return Err(Transient(format!("HTTP {} desde {}: {}", status, url, short)).into());
             }
-            anyhow::bail!("HTTP {} desde {}: {}", status, url, short);
+            let msg = format!("HTTP {} desde {}: {}", status, url, short);
+            if code == 400 || code == 422 {
+                return Err(BadRequest(msg).into());
+            }
+            anyhow::bail!(msg);
         }
 
         // Fallback si el endpoint respondió JSON no-streaming
         if content_type.contains("application/json") && !content_type.contains("text/event-stream") {
             let body_text = resp.text().await?;
-            return self.parse_non_streaming_response(&body_text, t0.elapsed().as_millis());
+            return self.parse_non_streaming_response(&body_text, t0.elapsed().as_millis(), model);
         }
 
         let mut acc = StreamAcc::default();
@@ -401,13 +548,7 @@ impl LlamaClient {
         }
 
         let elapsed_ms = t0.elapsed().as_millis();
-        let mut reasoning = acc.reasoning;
-        if reasoning.trim().is_empty() {
-            let inline = self.extract_inline_thinking(&acc.raw_content);
-            if !inline.is_empty() {
-                reasoning = inline;
-            }
-        }
+        let reasoning = self.pick_reasoning(model, acc.reasoning, acc.reasoning_short, &acc.raw_content);
         let clean_content = self.strip_thinking(&acc.raw_content);
 
         let tool_calls: Vec<ToolCall> = acc
@@ -444,7 +585,7 @@ impl LlamaClient {
         })
     }
 
-    fn parse_non_streaming_response(&self, body_text: &str, elapsed_ms: u128) -> Result<LlmResponse> {
+    fn parse_non_streaming_response(&self, body_text: &str, elapsed_ms: u128, model: &str) -> Result<LlmResponse> {
         let data: Value = serde_json::from_str(body_text)
             .with_context(|| "Respuesta JSON inválida desde llama-server")?;
 
@@ -452,10 +593,8 @@ impl LlamaClient {
         let msg = &choice["message"];
 
         let raw_content = msg["content"].as_str().unwrap_or("").to_string();
-        let mut reasoning = msg["reasoning_content"].as_str().unwrap_or("").to_string();
-        if reasoning.trim().is_empty() {
-            reasoning = self.extract_inline_thinking(&raw_content);
-        }
+        let field = |k: &str| msg[k].as_str().unwrap_or("").to_string();
+        let reasoning = self.pick_reasoning(model, field("reasoning_content"), field("reasoning"), &raw_content);
         let clean_content = self.strip_thinking(&raw_content);
 
         let mut tool_calls: Vec<ToolCall> = Vec::new();
@@ -751,6 +890,8 @@ impl SlotOutcome {
 struct StreamAcc {
     raw_content: String,
     reasoning: String,
+    /// Campo `reasoning` (algunos servidores mandan el mismo texto en los dos).
+    reasoning_short: String,
     tool_acc: BTreeMap<usize, (String, String, String, String)>,
     prompt_tokens: usize,
     completion_tokens: usize,
@@ -798,6 +939,9 @@ impl StreamAcc {
         if let Some(rc) = delta["reasoning_content"].as_str() {
             self.reasoning.push_str(rc);
             self.streamed_chunks += 1;
+        } else if let Some(rc) = delta["reasoning"].as_str() {
+            self.reasoning_short.push_str(rc);
+            self.streamed_chunks += 1;
         }
         if let Some(c) = delta["content"].as_str() {
             self.raw_content.push_str(c);
@@ -832,6 +976,17 @@ impl StreamAcc {
         }
     }
 }
+
+/// Petición rechazada (400/422): repetirla igual no sirve.
+#[derive(Debug)]
+struct BadRequest(String);
+
+impl std::fmt::Display for BadRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+impl std::error::Error for BadRequest {}
 
 /// Error reintentable (conexión, timeout, 429/5xx).
 #[derive(Debug)]
@@ -1017,6 +1172,7 @@ mod tests {
             }]),
             tool_call_id: None,
             name: None,
+            reasoning_content: None,
         };
 
         let sanitized = client.sanitize_history(&[broken_msg], false);
@@ -1045,6 +1201,7 @@ mod tests {
                 tool_calls: Some(vec![call("a"), call("b")]),
                 tool_call_id: None,
                 name: None,
+                reasoning_content: None,
             },
             ChatMessage::tool_result("a", "read_file", "ok"),
         ];

@@ -21,7 +21,7 @@ pub struct Checkpoint {
 async fn git(workspace: &Path, args: &[&str], envs: &[(&str, &str)]) -> Option<String> {
     let mut c = tokio::process::Command::new("git");
     // Fidelidad byte a byte: sin conversión CRLF/LF (core.autocrlf=true es común en Windows)
-    c.args(["-c", "core.autocrlf=false", "-c", "core.safecrlf=false"])
+    c.args(["-c", "core.autocrlf=false", "-c", "core.safecrlf=false", "-c", "core.quotePath=false"])
         .args(args)
         .current_dir(workspace);
     for (k, v) in envs {
@@ -66,7 +66,12 @@ async fn snapshot_commit(workspace: &Path, label: &str) -> Option<String> {
         if !ok {
             return None;
         }
-        git(workspace, &["add", "-A", "--", ".", EXCLUDE], &env).await?;
+        let mut add = vec!["add", "-A", "--", "."];
+        // `git add` termina con error si se excluye una ruta que .gitignore ya ignora
+        if git(workspace, &["check-ignore", "-q", ".harness"], &[]).await.is_none() {
+            add.push(EXCLUDE);
+        }
+        git(workspace, &add, &env).await?;
         let tree = git(workspace, &["write-tree"], &env).await?;
         let mut args = vec!["commit-tree", tree.as_str(), "-m", label];
         if let Some(h) = &head {
@@ -96,6 +101,22 @@ pub async fn create_git_checkpoint(workspace: &Path, label: &str) -> Option<Chec
     git(workspace, &["update-ref", &ref_name, &commit], &[]).await?;
     prune_old(workspace).await;
     Some(Checkpoint { commit, ref_name })
+}
+
+/// Archivos que existían en el checkpoint y ahora tienen otro contenido o ya no están.
+/// Los nuevos no cuentan, ni los lockfiles que reescriben las herramientas de compilación.
+pub async fn files_altered_since(workspace: &Path, ck: &Checkpoint) -> Vec<String> {
+    let Some(now) = snapshot_commit(workspace, "post").await else {
+        return Vec::new();
+    };
+    let args = ["-c", "core.quotepath=off", "diff", "--relative", "--no-renames", "--name-only", "--diff-filter=MDT", ck.commit.as_str(), now.as_str()];
+    git(workspace, &args, &[])
+        .await
+        .unwrap_or_default()
+        .lines()
+        .filter(|f| !f.ends_with(".lock") && !f.ends_with("package-lock.json"))
+        .map(str::to_string)
+        .collect()
 }
 
 async fn prune_old(workspace: &Path) {
@@ -169,6 +190,7 @@ pub async fn rollback(workspace: &Path, target: Option<&str>) -> String {
     };
 
     let mut removed = 0usize;
+    let mut not_removed: Vec<String> = Vec::new();
     let mut restore: Vec<String> = Vec::new();
     for line in diff.lines() {
         let mut parts = line.splitn(2, '\t');
@@ -176,8 +198,9 @@ pub async fn rollback(workspace: &Path, target: Option<&str>) -> String {
             continue;
         };
         if status.starts_with('A') {
-            if std::fs::remove_file(workspace.join(path)).is_ok() {
-                removed += 1;
+            match std::fs::remove_file(workspace.join(path)) {
+                Ok(_) => removed += 1,
+                Err(e) => not_removed.push(format!("{} ({})", path, e)),
             }
         } else {
             restore.push(path.to_string());
@@ -193,6 +216,13 @@ pub async fn rollback(workspace: &Path, target: Option<&str>) -> String {
             );
         }
     }
+    if !not_removed.is_empty() {
+        return format!(
+            "[ERROR rollback]: restaurado solo en parte; no se pudieron eliminar {} archivos: {}",
+            not_removed.len(),
+            not_removed.iter().take(10).cloned().collect::<Vec<_>>().join(", ")
+        );
+    }
     format!(
         "[OK] Workspace restaurado a {} ({} archivos recuperados, {} archivos nuevos eliminados).",
         &target_commit[..target_commit.len().min(10)],
@@ -204,7 +234,9 @@ pub async fn rollback(workspace: &Path, target: Option<&str>) -> String {
 /// Resumen compacto (`git status -s` + `git diff --stat`) acotado al workspace.
 pub async fn get_git_diff_summary(workspace: &Path) -> String {
     let stat = git(workspace, &["diff", "--stat", "--", "."], &[]).await.unwrap_or_default();
-    let status = git(workspace, &["status", "--short", "--untracked-files=all", "--", "."], &[]).await.unwrap_or_default();
+    let Some(status) = git(workspace, &["status", "--short", "--untracked-files=all", "--", "."], &[]).await else {
+        return "Desconocidos: no es un repositorio Git o `git status` falló.".to_string();
+    };
     let status: String = status.lines().take(40).collect::<Vec<_>>().join("\n");
 
     if stat.is_empty() && status.is_empty() {
@@ -267,6 +299,44 @@ mod tests {
         let st = Command::new("git").args(["diff", "--cached", "--name-only"]).current_dir(&ws).output().unwrap();
         assert!(String::from_utf8_lossy(&st.stdout).trim().is_empty());
         let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn altered_files_include_untracked_ones_but_not_new_or_lockfiles() {
+        let ws = init_repo("alt");
+        fs::write(ws.join("página.html"), "buena\n").unwrap();
+        fs::write(ws.join("borrar.txt"), "x\n").unwrap();
+        fs::write(ws.join("Cargo.lock"), "1\n").unwrap();
+        let ck = create_git_checkpoint(&ws, "c").await.unwrap();
+        assert!(files_altered_since(&ws, &ck).await.is_empty());
+        fs::write(ws.join("página.html"), "otra\n").unwrap();
+        fs::remove_file(ws.join("borrar.txt")).unwrap();
+        fs::write(ws.join("Cargo.lock"), "2\n").unwrap();
+        fs::write(ws.join("nuevo.txt"), "x\n").unwrap();
+        assert_eq!(files_altered_since(&ws, &ck).await, ["borrar.txt", "página.html"]);
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn checkpoint_never_captures_harness_dir_ignored_or_not() {
+        for ignored in [true, false] {
+            let ws = init_repo("ign");
+            if ignored {
+                fs::write(ws.join(".gitignore"), "**/.harness/\n").unwrap();
+            }
+            fs::create_dir_all(ws.join(".harness")).unwrap();
+            fs::write(ws.join(".harness/PLAN.md"), "plan\n").unwrap();
+            fs::write(ws.join("nuevo.txt"), "x\n").unwrap();
+            let ck = create_git_checkpoint(&ws, "c").await.unwrap_or_else(|| panic!("ignored={ignored}"));
+            let ls = Command::new("git")
+                .args(["ls-tree", "-r", "--name-only", &ck.commit])
+                .current_dir(&ws)
+                .output()
+                .unwrap();
+            let files = String::from_utf8_lossy(&ls.stdout).to_string();
+            assert!(files.contains("nuevo.txt") && !files.contains(".harness"), "{}", files);
+            let _ = fs::remove_dir_all(&ws);
+        }
     }
 
     #[tokio::test]

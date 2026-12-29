@@ -1,11 +1,13 @@
 use crate::config::HarnessConfig;
-use crate::core::checkpoint::{create_git_checkpoint, get_git_diff_summary};
-use crate::core::client::{sanitize_tool_calls_for_storage, ChatMessage, LlamaClient};
+use crate::core::checkpoint::{create_git_checkpoint, files_altered_since, get_git_diff_summary};
+use crate::core::client::{is_user_request, sanitize_tool_calls_for_storage, ChatMessage, LlamaClient};
 use crate::core::events::{self, AgentEvent};
 use crate::core::loop_guard::{extract_tolerant_tool_calls, malformed_tool_call_hint, MAX_MALFORMED_TOOL_RETRIES};
 use crate::core::runtime::{AgentRunner, LlmParams};
+use crate::core::source_gate::SourceGate;
 use crate::interfaces::tui_hud;
 use crate::skills::match_triggered_skills;
+use crate::tools::mcp_client::{is_mcp_entry, McpSession};
 use crate::tools::{compact_log_output, get_tools_schema, proc};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -20,7 +22,7 @@ pub struct SubagentReport {
     pub subagent_name: String,
     pub role: String,
     pub model_used: String,
-    /// `COMPLETED_VERIFIED` · `COMPLETED` · `COMPLETED_NO_EDITS` · `VERIFY_FAILED` · `MAX_ITERATIONS_REACHED`
+    /// `COMPLETED_VERIFIED` · `COMPLETED` · `COMPLETED_NO_EDITS` · `INCOMPLETE` · `VERIFY_FAILED` · `MAX_ITERATIONS_REACHED` · `TIME_LIMIT`
     pub status: String,
     pub iterations_used: usize,
     pub ephemeral_tokens_discarded: usize,
@@ -28,6 +30,8 @@ pub struct SubagentReport {
     pub git_checkpoint_ref: Option<String>,
     pub git_changes: String,
     pub summary_deliverable: String,
+    /// Editó archivos con sus herramientas de edición.
+    pub files_changed: bool,
 }
 
 impl SubagentReport {
@@ -99,10 +103,29 @@ pub async fn run_disposable_subagent(
     task_brief: &str,
     context_hints: Option<&str>,
 ) -> Result<SubagentReport> {
+    let sources = SourceGate::from_request(workspace, task_brief).with_minutes(config.context_budget.max_minutes);
+    run_subagent_with_sources(client, config, workspace, agent_name, task_brief, context_hints, &sources).await
+}
+
+/// Igual, pero con las fuentes del objetivo original del usuario: lo que lea un subagente cuenta
+/// para los siguientes, y ninguno escribe antes de que alguien las haya leído.
+pub async fn run_subagent_with_sources(
+    client: &LlamaClient,
+    config: &HarnessConfig,
+    workspace: &Path,
+    agent_name: &str,
+    task_brief: &str,
+    context_hints: Option<&str>,
+    sources: &SourceGate,
+) -> Result<SubagentReport> {
     let agent_cfg = config
         .agents
         .get(agent_name)
-        .with_context(|| format!("El subagente '{}' no existe en config.yaml", agent_name))?;
+        .with_context(|| {
+            let mut names: Vec<&str> = config.agents.keys().map(|k| k.as_str()).filter(|k| *k != "ti_manager").collect();
+            names.sort();
+            format!("El subagente '{}' no existe en la configuración. Disponibles: {}", agent_name, names.join(", "))
+        })?;
     if agent_name == "ti_manager" {
         anyhow::bail!("`ti_manager` no puede delegarse a sí mismo como subagente");
     }
@@ -117,7 +140,8 @@ pub async fn run_disposable_subagent(
     tui_hud::set_activity(format!("🤖 @{} (0/{}) • {}", agent_name, agent_cfg.max_iterations, agent_cfg.model));
 
     let has_tool = |t: &str| agent_cfg.allowed_tools.iter().any(|x| x == t);
-    let can_mutate = has_tool("apply_diff") || has_tool("write_file") || has_tool("shell_exec");
+    let edits = has_tool("apply_diff") || has_tool("write_file");
+    let can_mutate = edits || has_tool("shell_exec");
     let checkpoint = if can_mutate && config.context_budget.auto_git_checkpoint {
         create_git_checkpoint(workspace, &format!("pre-{}", agent_name)).await
     } else {
@@ -126,32 +150,59 @@ pub async fn run_disposable_subagent(
 
     // Contexto efímero aislado
     let mut messages: Vec<ChatMessage> = vec![ChatMessage::system(&agent_cfg.system_prompt)];
-    let auto_skills_block = match match_triggered_skills(workspace, task_brief, 2) {
+    let auto_skills_block = match match_triggered_skills(workspace, task_brief, 2, agent_name) {
         Some((matched, body)) => {
             tui_hud::push_notice(1, false, &format!("📚 skills · {}", matched.join(", ")));
             body
         }
         None => String::new(),
     };
-    let user_payload = crate::core::agent_spec::subagent_user_message(
+    let mut user_payload = crate::core::agent_spec::subagent_user_message(
         workspace,
         &auto_skills_block,
         context_hints,
         task_brief,
     );
+    if has_tool("read_file") && edits {
+        if let Some(r) = sources.reminder() {
+            user_payload.push_str(&format!("\n\n{}", r));
+        }
+    }
+    if let Some(n) = sources.request_note(task_brief, edits) {
+        user_payload.push_str(&format!("\n\n{}", n));
+    }
+    let mcp = McpSession::open(config, workspace, &agent_cfg.allowed_tools).await;
+    if !mcp.problems.is_empty() {
+        let what = mcp.problems.join("; ");
+        tui_hud::push_notice(1, true, &format!("⚠️ MCP no disponible para @{}: {}", agent_name, what));
+        user_payload.push_str(&format!(
+            "\n\n[HERRAMIENTAS MCP NO DISPONIBLES]: {}. Lo que dependía de ellas NO se puede probar: dilo en tu reporte y no lo des por verificado.",
+            what
+        ));
+    }
     messages.push(ChatMessage::user(user_payload));
 
-    let mut runner = AgentRunner::new(client, config, workspace, agent_name, agent_cfg.allowed_tools.clone(), 1);
+    let allowed: Vec<String> =
+        agent_cfg.allowed_tools.iter().filter(|t| !is_mcp_entry(t)).cloned().chain(mcp.names()).collect();
+    let mut tool_schemas = get_tools_schema(&allowed);
+    tool_schemas.extend(mcp.schemas.iter().cloned());
+    let mut runner = AgentRunner::new(client, config, workspace, agent_name, allowed.clone(), 1);
+    runner.mcp = mcp;
+    runner.sources = Some(sources);
     let params = LlmParams {
         model: &agent_cfg.model,
-        tools: Some(get_tools_schema(&agent_cfg.allowed_tools)),
+        tools: Some(tool_schemas),
         temperature: agent_cfg.temperature,
         max_tokens: agent_cfg.max_tokens,
         extra_body: agent_cfg.effective_extra_body(),
     };
 
-    let edits_expected = (has_tool("write_file") || has_tool("apply_diff")) && !brief_forbids_edits(task_brief);
-    let verify_cmd = if edits_expected {
+    // Solo a quien tiene `apply_diff` se le exige editar: un arquitecto o investigador con
+    // `write_file` cumple igual entregando su análisis
+    let edits_expected = has_tool("apply_diff") && !brief_forbids_edits(task_brief);
+    // La verificación depende de lo que se editó, no de cómo esté redactado el encargo
+    // («corrige X; no modifiques los tests» también se verifica)
+    let verify_cmd = if has_tool("write_file") || has_tool("apply_diff") {
         agent_verify_command(config, &agent_cfg.verify_command)
     } else {
         None
@@ -167,11 +218,15 @@ pub async fn run_disposable_subagent(
     let mut verify_attempts = 0usize;
     let mut continuations = 0usize;
     let mut malformed_retries = 0usize;
+    let mut empty_retries = 0usize;
     let mut partial_answer = String::new();
     let mut api_hallucination: Option<(&'static EcosystemApiRule, usize)> = None;
     let mut last_content = String::new();
 
     for step in 1..=agent_cfg.max_iterations {
+        if sources.time_is_up() {
+            break;
+        }
         steps_used = step;
         tui_hud::set_activity(format!(
             "🤖 @{} (Paso {}/{}) • {}",
@@ -188,14 +243,14 @@ pub async fn run_disposable_subagent(
             tui_hud::push_thinking(1, agent_name, &resp.reasoning);
         }
 
-        let tool_calls = extract_tolerant_tool_calls(&resp.content, &resp.tool_calls, &agent_cfg.allowed_tools);
+        let tool_calls = extract_tolerant_tool_calls(&resp.content, &resp.tool_calls, &allowed);
 
         if tool_calls.is_empty() {
             // Respuesta cortada por max_tokens → pedir continuación una vez
             if resp.finish_reason == "length" && continuations < MAX_LENGTH_CONTINUATIONS {
                 continuations += 1;
                 partial_answer.push_str(&resp.content);
-                messages.push(ChatMessage::assistant(&resp.content));
+                messages.push(ChatMessage::assistant_turn(&resp, None));
                 messages.push(ChatMessage::user(
                     "[SISTEMA]: tu respuesta se cortó por límite de tokens. Continúa exactamente donde quedaste, más conciso.",
                 ));
@@ -204,20 +259,35 @@ pub async fn run_disposable_subagent(
             // Intento de tool call ilegible (JSON roto, etiqueta incompleta): pedir reintento en vez
             // de tomarlo como respuesta final. Frecuente en modelos de 1-4B.
             if malformed_retries < MAX_MALFORMED_TOOL_RETRIES {
-                if let Some(hint) = malformed_tool_call_hint(&resp.content, &agent_cfg.allowed_tools) {
+                if let Some(hint) = malformed_tool_call_hint(&resp.content, &allowed) {
                     malformed_retries += 1;
                     tui_hud::push_notice(
                         1,
                         true,
                         &format!("⚠️ @{}: tool call mal formada; pidiendo reintento ({}/{}).", agent_name, malformed_retries, MAX_MALFORMED_TOOL_RETRIES),
                     );
-                    messages.push(ChatMessage::assistant(&resp.content));
+                    messages.push(ChatMessage::assistant_turn(&resp, None));
                     messages.push(ChatMessage::user(hint));
                     continue;
                 }
             }
-            let answer = format!("{}{}", partial_answer, resp.content).trim().to_string();
+            let mut answer = format!("{}{}", partial_answer, resp.content).trim().to_string();
+            // Sin texto (p. ej. todo el turno se fue en razonar) no hay entrega: pedirla una vez
+            if answer.is_empty() && empty_retries == 0 {
+                empty_retries += 1;
+                messages.push(ChatMessage::assistant_turn(&resp, None));
+                messages.push(ChatMessage::user(
+                    "[SISTEMA]: tu respuesta llegó vacía. Usa una herramienta o entrega ya tu resumen final, breve.",
+                ));
+                continue;
+            }
             partial_answer.clear();
+            let incomplete = answer.is_empty()
+                || resp.finish_reason == "length"
+                || malformed_tool_call_hint(&resp.content, &allowed).is_some();
+            if answer.is_empty() {
+                answer = build_fallback_progress_digest(&messages, step, &last_content);
+            }
 
             // Compuerta de verificación: el harness decide, no el modelo
             if let Some(cmd) = verify_cmd.as_deref().filter(|_| edits_made > 0) {
@@ -225,7 +295,7 @@ pub async fn run_disposable_subagent(
                 tui_hud::push_action(1, "Verify", cmd, &format!("intento {}", verify_attempts));
                 let (ok, out) = run_verify(workspace, config, cmd).await;
                 if ok {
-                    status = "COMPLETED_VERIFIED".into();
+                    status = if incomplete { "INCOMPLETE" } else { "COMPLETED_VERIFIED" }.into();
                     final_deliverable = format!("{}\n[Verificación `{}`: OK]", answer, cmd);
                     break;
                 }
@@ -243,7 +313,9 @@ pub async fn run_disposable_subagent(
                 break;
             }
 
-            status = if edits_expected && edits_made == 0 {
+            status = if incomplete {
+                "INCOMPLETE".into()
+            } else if edits_expected && edits_made == 0 {
                 "COMPLETED_NO_EDITS".into()
             } else {
                 "COMPLETED".into()
@@ -252,13 +324,8 @@ pub async fn run_disposable_subagent(
             break;
         }
 
-        messages.push(ChatMessage {
-            role: "assistant".to_string(),
-            content: if resp.content.is_empty() { None } else { Some(resp.content.clone()) },
-            tool_calls: Some(sanitize_tool_calls_for_storage(&tool_calls)),
-            tool_call_id: None,
-            name: None,
-        });
+        malformed_retries = 0;
+        messages.push(ChatMessage::assistant_turn(&resp, Some(sanitize_tool_calls_for_storage(&tool_calls))));
 
         let step_label = format!("paso {}/{}", step, agent_cfg.max_iterations);
         let mut made_edit_this_step = false;
@@ -351,15 +418,16 @@ pub async fn run_disposable_subagent(
     }
 
     if status.is_empty() {
-        status = "MAX_ITERATIONS_REACHED".into();
+        let by_time = sources.time_is_up();
+        status = if by_time { "TIME_LIMIT" } else { "MAX_ITERATIONS_REACHED" }.into();
         tui_hud::set_activity(format!("🤖 @{} (síntesis de cierre)", agent_name));
         messages.push(ChatMessage::user(format!(
-            "[CIERRE POR LÍMITE DE {} ITERACIONES]: Se agotaron tus pasos de herramientas. NO invoques más herramientas ni bloques <tool_call>. \
+            "[CIERRE POR LÍMITE DE {}]: Se agotaron tus pasos de herramientas. NO invoques más herramientas ni bloques <tool_call>. \
              Redacta AHORA un resumen ejecutivo conciso (<250 palabras) para el TI Manager con:\n\
              1. Qué cambios, archivos o verificaciones concretas lograste completar.\n\
              2. Qué errores exactos (`archivo:línea` y causa) o subtareas quedaron pendientes.\n\
              3. Cuál debe ser el siguiente paso puntual recomendado.",
-            agent_cfg.max_iterations
+            if by_time { "TIEMPO".to_string() } else { format!("{} ITERACIONES", agent_cfg.max_iterations) }
         )));
         let synth = runner
             .call_llm(
@@ -402,6 +470,26 @@ pub async fn run_disposable_subagent(
         );
     }
 
+    if let Some(w) = sources.unread_warning().filter(|_| edits_made > 0) {
+        final_deliverable.push_str(&format!("\n{}", w));
+    }
+
+    // Un agente sin herramientas de edición puede reescribir archivos desde la consola, sin pasar
+    // por la guarda de `write_file`: el manager tiene que enterarse.
+    if let (false, Some(c)) = (edits, &checkpoint) {
+        let altered = files_altered_since(workspace, c).await;
+        if !altered.is_empty() {
+            let shown = altered.iter().take(8).cloned().collect::<Vec<_>>().join(", ");
+            let more = altered.len().saturating_sub(8);
+            let extra = if more > 0 { format!(" y {} más", more) } else { String::new() };
+            tui_hud::push_notice(1, true, &format!("⚠️ @{} cambió archivos que no le tocaba editar: {}{}", agent_name, shown, extra));
+            final_deliverable.push_str(&format!(
+                "\n[AVISO DEL HARNESS]: @{} no es un agente de edición, pero cambió o borró archivos que ya existían: {}{}. Puede haber perdido trabajo de otro agente. Si no se lo pediste, restáuralos con git_rollback, checkpoint \"{}\", antes de seguir.",
+                agent_name, shown, extra, c.ref_name
+            ));
+        }
+    }
+
     let git_changes = if can_mutate {
         get_git_diff_summary(workspace).await
     } else {
@@ -425,6 +513,7 @@ pub async fn run_disposable_subagent(
         git_checkpoint_ref: checkpoint.map(|c| c.ref_name),
         git_changes,
         summary_deliverable: final_deliverable,
+        files_changed: edits_made > 0,
     })
 }
 
@@ -516,10 +605,15 @@ fn summarize_tool_args_for_ledger(tool_name: &str, raw_args: &str) -> String {
     }
 }
 
+pub(crate) const ESCALATION_PREFIX: &str = "[ESCALACIÓN HUMANA";
+const REQUEST_LINE: &str = "- El usuario pidió antes: ";
+const MAX_REQUEST_LINES: usize = 8;
+
 /// Compacta los mensajes intermedios de una sesión larga (subagente o TI Manager)
 /// preservando intactos:
 /// - `messages[0]`: System Prompt
 /// - `messages[1]`: Tarea Inicial del Usuario/TI Manager
+/// - La petición más reciente del usuario, completa, y las anteriores resumidas
 /// - Una bitácora sintetizada y acotada (nunca duplica payloads gigantes de `write_file`)
 /// - El último intercambio completo (sin partir nunca un par `assistant` -> `tool`)
 pub(crate) fn compact_ephemeral_history(messages: &mut Vec<ChatMessage>) {
@@ -537,8 +631,18 @@ pub(crate) fn compact_ephemeral_history(messages: &mut Vec<ChatMessage>) {
     }
 
     let mut ledger_lines: Vec<String> = Vec::new();
+    // Lo que dijo el usuario no se pierde aunque la bitácora se recorte
+    let mut request_lines: Vec<String> = Vec::new();
+    // Si la petición vigente cae en la zona compactada se conserva íntegra
+    let current_request = messages
+        .iter()
+        .rposition(is_user_request)
+        .filter(|i| (2..end_compact_idx).contains(i));
 
-    for msg in &messages[2..end_compact_idx] {
+    for (idx, msg) in messages.iter().enumerate().take(end_compact_idx).skip(2) {
+        if Some(idx) == current_request {
+            continue;
+        }
         match msg.role.as_str() {
             "assistant" => {
                 if let Some(tcs) = &msg.tool_calls {
@@ -579,8 +683,16 @@ pub(crate) fn compact_ephemeral_history(messages: &mut Vec<ChatMessage>) {
             "user" => {
                 // Evitar re-anidar encabezados de compactaciones previas de forma infinita
                 if let Some(text) = &msg.content {
+                    if is_user_request(msg) || text.starts_with(ESCALATION_PREFIX) {
+                        let goal = text.split_once("Objetivo del Usuario:\n").map_or(text.as_str(), |(_, g)| g);
+                        let flat = goal.split_whitespace().collect::<Vec<_>>().join(" ");
+                        request_lines.push(format!("{}{}", REQUEST_LINE, flat.chars().take(500).collect::<String>()));
+                        continue;
+                    }
                     for line in text.lines() {
-                        if line.starts_with("- ") || line.starts_with("  ↳ ") {
+                        if line.starts_with(REQUEST_LINE) {
+                            request_lines.push(line.to_string());
+                        } else if line.starts_with("- ") || line.starts_with("  ↳ ") {
                             ledger_lines.push(line.chars().take(240).collect());
                         }
                     }
@@ -596,16 +708,24 @@ pub(crate) fn compact_ephemeral_history(messages: &mut Vec<ChatMessage>) {
         ledger_lines.drain(..drop_n);
     }
 
+    if request_lines.len() > MAX_REQUEST_LINES {
+        let drop_n = request_lines.len() - MAX_REQUEST_LINES;
+        request_lines.drain(..drop_n);
+    }
+    request_lines.append(&mut ledger_lines);
+
     let summary_msg = ChatMessage::user(format!(
         "[MEMORIA COMPACTADA DE ITERACIONES PREVIAS — NO REPETIR ESTAS CONSULTAS]\n\
          {}\n\
          [Continúa con la tarea usando `apply_diff` para editar archivos existentes sin reescribir ficheros completos]",
-        ledger_lines.join("\n")
+        request_lines.join("\n")
     ));
+    let current_request = current_request.map(|i| messages[i].clone());
 
     let tail: Vec<ChatMessage> = messages.split_off(end_compact_idx);
     messages.truncate(2);
     messages.push(summary_msg);
+    messages.extend(current_request);
     messages.extend(tail);
 }
 
@@ -763,6 +883,34 @@ mod tests {
     use crate::core::client::{FunctionCall, ToolCall};
 
     #[test]
+    fn compaction_keeps_what_the_user_asked_even_after_several_rounds() {
+        let goal = |g: &str| ChatMessage::user(crate::core::agent_spec::manager_user_message(Path::new("/ws"), g));
+        let mut msgs = vec![ChatMessage::system("sys"), goal("PRIMERA")];
+        let work = |msgs: &mut Vec<ChatMessage>| {
+            for i in 0..30 {
+                msgs.push(ChatMessage::assistant(format!("nota {}", i)));
+                msgs.push(ChatMessage::tool_result("x", "read_file", "dato"));
+            }
+        };
+        work(&mut msgs);
+        msgs.push(goal("SEGUNDA: usa puerto 9000"));
+        msgs.push(ChatMessage::user(format!("{} TRAS 2 FALLOS]: usa la opción B", ESCALATION_PREFIX)));
+        work(&mut msgs);
+        let long = format!("TERCERA {}", "detalle ".repeat(400));
+        msgs.push(goal(&long));
+        for _ in 0..3 {
+            work(&mut msgs);
+            compact_ephemeral_history(&mut msgs);
+        }
+        let all: String = msgs.iter().filter_map(|m| m.content.clone()).collect::<Vec<_>>().join("\n");
+        assert!(all.contains("PRIMERA") && all.contains("SEGUNDA: usa puerto 9000") && all.contains("opción B"));
+        // La vigente sigue íntegra, una sola vez y como petición propia
+        assert_eq!(all.matches("TERCERA").count(), 1);
+        assert!(msgs.iter().any(|m| is_user_request(m) && m.content.as_deref().unwrap().contains(long.trim())));
+        assert!(msgs.len() <= 8, "{}", msgs.len());
+    }
+
+    #[test]
     fn compact_history_shrinks_large_write_file_and_keeps_valid_tail() {
         let big_code = "fn main() { println!(\"hello\"); }\n".repeat(450); // ~14 KB
         let make_write = |id: &str| ChatMessage {
@@ -782,6 +930,7 @@ mod tests {
             }]),
             tool_call_id: None,
             name: None,
+            reasoning_content: None,
         };
 
         let mut msgs = vec![
@@ -804,6 +953,7 @@ mod tests {
                 }]),
                 tool_call_id: None,
                 name: None,
+                reasoning_content: None,
             },
             ChatMessage::tool_result("c3", "shell_exec", "exit 0"),
         ];
@@ -836,6 +986,7 @@ mod tests {
                 }]),
                 tool_call_id: None,
                 name: None,
+                reasoning_content: None,
             },
             ChatMessage::tool_result(
                 "c1",

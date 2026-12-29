@@ -137,6 +137,9 @@ download_prebuilt() {
       rm -rf "$tmp"
       exit 1
     fi
+    [[ -n "$expected" && -n "$actual" ]] || echo "Aviso: no se pudo verificar el SHA-256 de ${asset}." >&2
+  else
+    echo "Aviso: la release no publica SHA256SUMS; ${asset} se instala sin verificar." >&2
   fi
   mkdir -p "$BIN_DIR"
   if ! tar -xzf "${tmp}/${asset}" -C "$tmp" || ! cp "${tmp}/oai-${target}/oai" "${BIN_DIR}/oai"; then
@@ -213,6 +216,8 @@ fi
 # Perfiles con nombre (config.<perfil>.yaml → `oai --profile <perfil>`): se copian si no existen
 for PROFILE_SRC in "${REPO_DIR}"/config/config.*.yaml; do
   [[ -f "$PROFILE_SRC" ]] || continue
+  # config.local* es la configuración privada de quien desarrolla y tendría prioridad sobre la global
+  [[ "$(basename "$PROFILE_SRC")" == config.local* ]] && continue
   PROFILE_DST="${CONFIG_DIR}/$(basename "$PROFILE_SRC")"
   if [[ ! -f "$PROFILE_DST" || "$FORCE_CONFIG" -eq 1 ]]; then
     cp "$PROFILE_SRC" "$PROFILE_DST"

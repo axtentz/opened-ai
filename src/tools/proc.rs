@@ -19,15 +19,33 @@ pub struct ProcOutput {
 
 /// Construye el comando de shell nativo (PowerShell en Windows, `sh -c` en Unix).
 pub fn shell_command(cmd: &str) -> Command {
-    if cfg!(windows) {
-        let mut c = Command::new("powershell");
-        c.args(["-NoProfile", "-NonInteractive", "-Command", cmd]);
+    Command::from(std_shell_command(cmd))
+}
+
+/// Nadie puede contestar a un editor, un paginador o una petición de credenciales.
+const NON_INTERACTIVE_ENV: &[(&str, &str)] = &[
+    ("GIT_EDITOR", "true"),
+    ("GIT_PAGER", "cat"),
+    ("PAGER", "cat"),
+    ("GIT_TERMINAL_PROMPT", "0"),
+    ("GCM_INTERACTIVE", "never"),
+    ("DEBIAN_FRONTEND", "noninteractive"),
+];
+
+pub fn std_shell_command(cmd: &str) -> std::process::Command {
+    let mut c = if cfg!(windows) {
+        // Sin esto PowerShell 5.1 escribe en la página de códigos OEM y se pierden los acentos
+        let utf8 = format!("[Console]::OutputEncoding=New-Object Text.UTF8Encoding $false;{}", cmd);
+        let mut c = std::process::Command::new("powershell");
+        c.args(["-NoProfile", "-NonInteractive", "-Command", &utf8]);
         c
     } else {
-        let mut c = Command::new("sh");
+        let mut c = std::process::Command::new("sh");
         c.args(["-c", cmd]);
         c
-    }
+    };
+    c.envs(NON_INTERACTIVE_ENV.iter().copied());
+    c
 }
 
 /// Aísla el proceso en su propio grupo para poder matar a todos sus hijos.
@@ -77,31 +95,77 @@ fn kill_tree_unix(pid: u32) {
     }
 }
 
-/// Lee un stream completo conservando solo los primeros `head` y los últimos `tail` bytes.
-async fn read_bounded<R: AsyncRead + Unpin>(mut r: R, head: usize, tail: usize) -> BoundedRead {
-    let mut first = Vec::new();
-    let mut last: std::collections::VecDeque<u8> = std::collections::VecDeque::new();
-    let mut truncated = false;
+/// Ata a este proceso todo lo que lance: si `oai` muere de golpe (límite de tiempo, cierre forzado), Windows
+/// cierra también sus navegadores y servidores. En Unix no hay equivalente y no hace nada.
+pub fn tie_children_to_this_process() -> bool {
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        #[repr(C)]
+        #[derive(Default)]
+        struct ExtendedLimits {
+            process_time: i64,
+            job_time: i64,
+            flags: u32,
+            min_ws: usize,
+            max_ws: usize,
+            active: u32,
+            affinity: usize,
+            priority: u32,
+            scheduling: u32,
+            io: [u64; 6],
+            memory: [usize; 4],
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn CreateJobObjectW(attrs: *const c_void, name: *const u16) -> *mut c_void;
+            fn SetInformationJobObject(job: *mut c_void, class: i32, info: *const c_void, len: u32) -> i32;
+            fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
+            fn GetCurrentProcess() -> *mut c_void;
+        }
+        const EXTENDED_LIMITS: i32 = 9;
+        const KILL_ON_JOB_CLOSE: u32 = 0x2000;
+        let info = ExtendedLimits { flags: KILL_ON_JOB_CLOSE, ..Default::default() };
+        // SAFETY: `info` tiene la disposición de JOBOBJECT_EXTENDED_LIMIT_INFORMATION y vive durante la llamada.
+        // El handle se deja abierto a propósito: al cerrarlo el sistema, cuando muere `oai`, termina el grupo.
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            !job.is_null()
+                && SetInformationJobObject(
+                    job,
+                    EXTENDED_LIMITS,
+                    &info as *const ExtendedLimits as *const c_void,
+                    std::mem::size_of::<ExtendedLimits>() as u32,
+                ) != 0
+                && AssignProcessToJobObject(job, GetCurrentProcess()) != 0
+        }
+    }
+    #[cfg(not(windows))]
+    false
+}
+
+type SharedRead = std::sync::Arc<std::sync::Mutex<BoundedRead>>;
+
+/// Lee un stream completo conservando solo los primeros `head` y los últimos `tail` bytes. Lo leído
+/// queda en `out` según llega: si hay que dejar de esperar, no se pierde.
+async fn read_bounded<R: AsyncRead + Unpin>(mut r: R, head: usize, tail: usize, out: SharedRead) {
     let mut buf = [0u8; 8192];
     loop {
         match r.read(&mut buf).await {
             Ok(0) | Err(_) => break,
             Ok(n) => {
-                for &b in &buf[..n] {
-                    if first.len() < head {
-                        first.push(b);
-                    } else {
-                        last.push_back(b);
-                        if last.len() > tail {
-                            last.pop_front();
-                            truncated = true;
-                        }
-                    }
+                let Ok(mut o) = out.lock() else { break };
+                let to_head = n.min(head.saturating_sub(o.0.len()));
+                o.0.extend_from_slice(&buf[..to_head]);
+                o.1.extend_from_slice(&buf[to_head..n]);
+                if o.1.len() > tail {
+                    let extra = o.1.len() - tail;
+                    o.1.drain(..extra);
+                    o.2 = true;
                 }
             }
         }
     }
-    (first, last.into_iter().collect(), truncated)
 }
 
 fn join_bounded(head: Vec<u8>, tail: Vec<u8>, truncated: bool) -> String {
@@ -126,8 +190,9 @@ pub async fn run(mut cmd: Command, timeout: Duration, max_bytes: usize) -> std::
     let pid = child.id();
     let head = (max_bytes / 3).max(256);
     let tail = max_bytes.saturating_sub(head).max(512);
-    let out_task = child.stdout.take().map(|s| tokio::spawn(read_bounded(s, head, tail)));
-    let err_task = child.stderr.take().map(|s| tokio::spawn(read_bounded(s, head, tail)));
+    let (out_buf, err_buf) = (SharedRead::default(), SharedRead::default());
+    let out_task = child.stdout.take().map(|s| tokio::spawn(read_bounded(s, head, tail, out_buf.clone())));
+    let err_task = child.stderr.take().map(|s| tokio::spawn(read_bounded(s, head, tail, err_buf.clone())));
 
     let (code, timed_out) = match tokio::time::timeout(timeout, child.wait()).await {
         Ok(Ok(status)) => (status.code(), false),
@@ -141,24 +206,19 @@ pub async fn run(mut cmd: Command, timeout: Duration, max_bytes: usize) -> std::
         }
     };
 
-    // Un nieto en background puede mantener abiertos los pipes: no esperar indefinidamente.
-    let collect = |t: Option<tokio::task::JoinHandle<BoundedRead>>| async move {
-        match t {
-            Some(h) => {
-                let abort = h.abort_handle();
-                match tokio::time::timeout(Duration::from_secs(3), h).await {
-                    Ok(Ok(v)) => v,
-                    _ => {
-                        abort.abort();
-                        (Vec::new(), Vec::new(), false)
-                    }
-                }
+    // Un nieto en background puede mantener abiertos los pipes: no esperar indefinidamente, pero
+    // entregar siempre lo que ya se leyó.
+    let collect = |t: Option<tokio::task::JoinHandle<()>>, buf: SharedRead| async move {
+        if let Some(h) = t {
+            let abort = h.abort_handle();
+            if tokio::time::timeout(Duration::from_secs(3), h).await.is_err() {
+                abort.abort();
             }
-            None => (Vec::new(), Vec::new(), false),
         }
+        buf.lock().map(|mut b| std::mem::take(&mut *b)).unwrap_or_default()
     };
-    let (oh, ot, otr) = collect(out_task).await;
-    let (eh, et, etr) = collect(err_task).await;
+    let (oh, ot, otr) = collect(out_task, out_buf).await;
+    let (eh, et, etr) = collect(err_task, err_buf).await;
 
     Ok(ProcOutput {
         code,
@@ -184,6 +244,32 @@ pub async fn run_args(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn output_survives_a_child_that_keeps_the_pipe_open() {
+        let cmd = if cfg!(windows) {
+            "echo listo; Start-Process -NoNewWindow ping -ArgumentList '-n','9','127.0.0.1'"
+        } else {
+            "echo listo; sleep 8 &"
+        };
+        let o = run(shell_command(cmd), Duration::from_secs(60), 4096).await.unwrap();
+        assert!(o.stdout.contains("listo"), "{:?}", o.stdout);
+        assert_eq!(o.code, Some(0));
+    }
+
+    #[tokio::test]
+    async fn shell_keeps_accents_exit_codes_and_never_opens_an_editor() {
+        let t = Duration::from_secs(30);
+        let (a, b, c) = tokio::join!(
+            run(shell_command("echo 'año ñandú ✓'"), t, 4096),
+            run(shell_command("exit 3"), t, 4096),
+            run(shell_command("git var GIT_EDITOR"), t, 4096)
+        );
+        let a = a.unwrap();
+        assert_eq!((a.stdout.trim(), a.code), ("año ñandú ✓", Some(0)));
+        assert_eq!(b.unwrap().code, Some(3));
+        assert_eq!(c.unwrap().stdout.trim(), "true");
+    }
 
     #[tokio::test]
     async fn timeout_kills_long_running_command() {

@@ -1,0 +1,92 @@
+{
+  "role": "explorer",
+  "cases": [
+    {
+      "id": "exp-search-symbol",
+      "task": "¿En qué archivos se usa la constante `TAX_RATE`?",
+      "expect": [ { "tool": "search_code", "args": { "query": "~TAX_RATE" } } ]
+    },
+    {
+      "id": "exp-find-toml",
+      "task": "Lista todos los archivos `*.toml` del proyecto.",
+      "expect": [ { "tool": "find_files", "args": { "pattern": "~toml" } } ]
+    },
+    {
+      "id": "exp-read-range",
+      "task": "Lee las líneas 10 a 40 de `src/app.py`.",
+      "expect": [ { "tool": "read_file", "args": { "path": "~src/app.py", "start_line": 10, "end_line": 40 } } ]
+    },
+    {
+      "id": "exp-list-dir",
+      "task": "¿Qué hay dentro de la carpeta `src/billing`?",
+      "expect": [
+        { "tool": "list_files", "args": { "subdir": "~billing" } },
+        { "tool": "find_files", "args": { "subdir": "~billing" } }
+      ]
+    },
+    {
+      "id": "exp-regex-tests",
+      "task": "Busca con una expresión regular todas las funciones de Python cuyo nombre empieza por `test_`.",
+      "expect": [ { "tool": "search_code", "args": { "query": "~test_" } } ]
+    },
+    {
+      "id": "exp-scoped-search",
+      "task": "Busca los usos de `unwrap()` únicamente dentro de `src/core`.",
+      "expect": [
+        { "tool": "search_code", "args": { "query": "~unwrap", "subdir": "~core" } },
+        { "tool": "search_code", "args": { "query": "~unwrap", "glob": "~core" } }
+      ]
+    },
+    {
+      "id": "exp-case-insensitive",
+      "task": "Busca la palabra `todo` en todo el repositorio sin distinguir mayúsculas de minúsculas.",
+      "expect": [ { "tool": "search_code", "args": { "query": "~todo", "case_sensitive": "!true" } } ]
+    },
+    {
+      "id": "exp-locate-struct",
+      "task": "¿Dónde se define la estructura `HarnessConfig`?",
+      "expect": [
+        { "tool": "search_code", "args": { "query": "~HarnessConfig" } },
+        { "tool": "find_files", "args": { "pattern": "~config" } }
+      ]
+    },
+    {
+      "id": "exp-follow-up-read",
+      "task": "¿Dónde se define `TAX_RATE` y cómo se usa en la factura? Muestra el código donde se usa.",
+      "history": [
+        {
+          "call": { "name": "search_code", "arguments": { "query": "TAX_RATE" } },
+          "result": "src/billing/tax.rs:12: pub const TAX_RATE: f64 = 0.15;\nsrc/billing/invoice.rs:40:     let tax = subtotal * TAX_RATE;"
+        }
+      ],
+      "expect": [ { "tool": "read_file", "args": { "path": "~invoice.rs" } } ]
+    },
+    {
+      "id": "exp-find-then-read",
+      "task": "Resume la arquitectura que describe la documentación del proyecto.",
+      "history": [
+        {
+          "call": { "name": "find_files", "arguments": { "pattern": "*.md" } },
+          "result": "README.md\nCHANGELOG.md\ndocs/arquitectura.md"
+        }
+      ],
+      "expect": [ { "tool": "read_file", "args": { "path": "~arquitectura.md" } } ]
+    },
+    {
+      "id": "exp-abstain-answer",
+      "task": "¿Cuál es el valor de `TAX_RATE`?",
+      "history": [
+        {
+          "call": { "name": "read_file", "arguments": { "path": "src/billing/tax.rs", "start_line": 1, "end_line": 20 } },
+          "result": "10 | use crate::money::Cents;\n11 | \n12 | pub const TAX_RATE: f64 = 0.15;\n13 | \n14 | pub fn tax_for(subtotal: f64) -> f64 {\n15 |     subtotal * TAX_RATE\n16 | }"
+        }
+      ],
+      "expect": [ { "no_tool": true, "answer_any": ["0.15", "15%", "15 %"] } ]
+    },
+    {
+      "id": "exp-abstain-out-of-scope",
+      "task": "Explica en una frase qué es un archivo `.gitignore`. No necesitas revisar el repositorio.",
+      "expect": [ { "no_tool": true } ]
+    }
+  ]
+}

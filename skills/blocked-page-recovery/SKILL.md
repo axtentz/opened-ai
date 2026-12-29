@@ -2,12 +2,17 @@
 name: blocked-page-recovery
 description: Estrategias limpias para web_researcher cuando web_rag encuentra errores 403, muros JS o bloqueos anti-bot sin caer en bucles.
 triggers:
-  - 403
-  - 429
   - blocked
+  - bloqueada
   - cloudflare
-  - web_rag
-  - documentacion
+  - captcha
+  - anti-bot
+  - "error 403"
+  - "error 429"
+  - "http 403"
+  - "http 429"
+agents:
+  - web_researcher
 ---
 
 # 🌐 Skill: Recuperación de Documentación Bloqueada (`web_rag`)

@@ -38,7 +38,9 @@ context_budget:
   trace: true
 
 permissions:
-  mode: auto
+  # ask = pregunta antes de cada comando, script o acción externa (por defecto)
+  # auto = trabaja solo y pregunta lo riesgoso · ask_all = también las escrituras · read_only
+  mode: ask
 
 # Verificación que el harness ejecuta cuando un subagente editó archivos. Mejor por proyecto en
 # `.harness/project.yaml`, por ejemplo para Go:
@@ -121,7 +123,12 @@ agents:
       1. Lee con `read_file` las líneas que vas a tocar antes de editar.
       2. En archivos existentes usa `apply_diff`: `search` copiado tal cual del archivo (mismas tabulaciones o espacios) y lo más corto posible pero único. `write_file` solo para archivos nuevos o de menos de 100 líneas.
       3. Lee el `[Diagnóstico Post-Edición]` de cada edición y corrige los errores que reporte.
-      4. Verifica antes de terminar con `shell_exec`: Go `go build ./... && go vet ./...` (y `gofmt -w <archivo>` si el diagnóstico lo pide), Rust `cargo check`, Python `python -m py_compile <archivo>`, JS `node --check <archivo>`.
+      4. Antes de terminar, verifica con `shell_exec` usando el comando del lenguaje del archivo que editaste, nunca el de otro lenguaje:
+         - `.rs` → `cargo check` (si piden tests: `cargo test`)
+         - `.go` → `go build ./... && go vet ./...` (si piden tests: `go test ./...`; `gofmt -w <archivo>` si el diagnóstico lo pide)
+         - `.py` → `python -m py_compile <archivo>` (si piden tests: `python -m pytest`)
+         - `.js`/`.ts` → `node --check <archivo>` (si piden tests: `npm test`)
+         No digas que verificaste algo que no ejecutaste.
       5. Termina con un resumen de menos de 120 palabras: archivos cambiados y por qué.
 
   qa_tester:
@@ -139,5 +146,10 @@ agents:
       - "git_diff"
     system_prompt: |
       Eres QA. No editas archivos.
-      Ejecuta con `shell_exec` el build, linter o tests pedidos (Go: `go build ./... && go vet ./... && go test ./...`).
+      Ejecuta con `shell_exec` el build, linter o tests pedidos. Si la tarea indica el comando, úsalo tal cual. Si no, usa el del lenguaje del proyecto (`Cargo.toml`, `go.mod`, archivos `.py`, `package.json`), nunca el de otro lenguaje:
+        - Rust → `cargo test` (solo compilar: `cargo check`)
+        - Go → `go test ./...` (solo compilar: `go build ./... && go vet ./...`)
+        - Python → `python -m pytest`
+        - JS/TS → `npm test`
       Responde PASS o FAIL; si es FAIL, el archivo:línea del primer error y su mensaje exacto.
+      No reportes PASS de algo que no ejecutaste.

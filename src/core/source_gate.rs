@@ -1,0 +1,333 @@
+//! Compuerta de fuentes: si el encargo pide basarse en un archivo («lee README.md y…»), ningún
+//! agente escribe hasta que alguno lo haya leído. Lo decide el harness, no el modelo, así que vale
+//! igual para uno de 2B que para uno grande que «ya sabe» lo que pone y se lo inventa.
+//!
+//! Es deliberadamente conservadora: solo actúa si el texto expresa intención de lectura y cita un
+//! archivo que existe (o tiene un equivalente claro, p. ej. `README.md` → `README.es.md`), y cede
+//! tras [`MAX_BLOCKS`] bloqueos para no atascar a un modelo que no consigue cumplirla.
+
+use regex::Regex;
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+const MAX_BLOCKS: usize = 2;
+const MAX_SOURCES: usize = 4;
+
+#[derive(Debug, Clone)]
+struct Source {
+    /// Nombre tal como lo escribió el usuario.
+    cited: String,
+    /// Ruta real relativa al workspace, con `/`.
+    path: String,
+    read: bool,
+}
+
+#[derive(Default)]
+struct State {
+    sources: Vec<Source>,
+    blocks: usize,
+    written_unread: bool,
+}
+
+/// Lo que comparten todos los agentes de una petición: el texto del usuario, sus fuentes y el tiempo.
+pub struct SourceGate {
+    state: Mutex<State>,
+    request: String,
+    closes_at: Option<Instant>,
+}
+
+fn re_intent() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| {
+        Regex::new(
+            r"(?i)\b(lee|leer|lees|leas|leed|lean|leyendo|léelo|léela|según|segun|basado|basada|basándote|basandote|básate|basate|consulta|revisa|resume|resumen|a partir de|read|reading|based on|according to|using|summari[sz]e|from)\b",
+        )
+        .unwrap()
+    })
+}
+
+fn re_file() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| Regex::new(r"(?i)[\w./\\-]*\w\.[a-z][a-z0-9]{0,7}\b|\breadme\b").unwrap())
+}
+
+fn re_url() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| Regex::new(r"(?i)\b[a-z][a-z0-9+.-]*://\S+").unwrap())
+}
+
+fn norm(p: &str) -> String {
+    let p = p.trim().replace('\\', "/");
+    p.trim_start_matches("./").to_lowercase()
+}
+
+/// Archivo del workspace al que se refiere `cited`: él mismo o, si no existe, una variante con el
+/// mismo nombre base y extensión en la misma carpeta (`README.es.md`, `readme.md`).
+fn resolve_source(workspace: &Path, cited: &str) -> Option<String> {
+    let root = workspace.canonicalize().ok()?;
+    let rel = |p: PathBuf| -> Option<String> {
+        let c = p.canonicalize().ok()?;
+        Some(c.strip_prefix(&root).ok()?.to_string_lossy().replace('\\', "/"))
+    };
+    let unified = cited.replace('\\', "/");
+    let exact = workspace.join(&unified);
+    if exact.is_file() {
+        return rel(exact);
+    }
+    let name = exact.file_name()?.to_string_lossy().to_lowercase();
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((s, e)) => (s.to_string(), Some(e.to_string())),
+        None => (name, None),
+    };
+    let mut found: Vec<PathBuf> = std::fs::read_dir(exact.parent()?)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file())
+        .filter(|p| {
+            let n = p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+            let same_stem = n.split('.').next() == Some(stem.as_str());
+            same_stem && ext.as_ref().is_none_or(|e| n.ends_with(&format!(".{}", e)))
+        })
+        .collect();
+    found.sort_by_key(|p| (p.as_os_str().len(), p.clone()));
+    rel(found.into_iter().next()?)
+}
+
+impl SourceGate {
+    pub fn from_request(workspace: &Path, text: &str) -> Self {
+        let mut sources: Vec<Source> = Vec::new();
+        if re_intent().is_match(text) {
+            let clean = re_url().replace_all(text, " ");
+            for m in re_file().find_iter(&clean) {
+                let cited = m.as_str().to_string();
+                if let Some(path) = resolve_source(workspace, &cited) {
+                    if !sources.iter().any(|s| s.path == path) {
+                        sources.push(Source { cited, path, read: false });
+                    }
+                }
+                if sources.len() == MAX_SOURCES {
+                    break;
+                }
+            }
+        }
+        Self {
+            state: Mutex::new(State { sources, ..Default::default() }),
+            request: text.trim().to_string(),
+            closes_at: None,
+        }
+    }
+
+    /// Reserva el último 15 % para la síntesis y el informe final.
+    pub fn with_minutes(mut self, minutes: u64) -> Self {
+        self.closes_at = (minutes > 0).then(|| Instant::now() + Duration::from_secs(minutes * 51));
+        self
+    }
+
+    #[cfg(test)]
+    pub fn already_closing(mut self) -> Self {
+        self.closes_at = Some(Instant::now());
+        self
+    }
+
+    pub fn time_is_up(&self) -> bool {
+        self.closes_at.is_some_and(|t| Instant::now() >= t)
+    }
+
+    /// Lo que pidió el usuario, acotado para no llenar el contexto de un modelo pequeño.
+    pub fn request_excerpt(&self) -> String {
+        let one_line = self.request.split_whitespace().collect::<Vec<_>>().join(" ");
+        if one_line.chars().count() <= 700 {
+            return one_line;
+        }
+        format!("{}…", one_line.chars().take(700).collect::<String>())
+    }
+
+    /// Recordatorio para un subagente: el resumen del manager puede perder requisitos por el camino.
+    /// Solo la recibe quien edita: un modelo pequeño que debía revisar la tomaba como encargo propio
+    /// y rehacía el trabajo de otro.
+    pub fn request_note(&self, brief: &str, edits: bool) -> Option<String> {
+        (self.request != brief.trim() && !self.request.is_empty()).then(|| {
+            if !edits {
+                return "[TU PAPEL]: lee, prueba o revisa. No crees ni reescribas archivos del proyecto salvo que tu encargo lo pida; si algo está mal, descríbelo en tu reporte.".to_string();
+            }
+            format!(
+                "[PETICIÓN ORIGINAL DEL USUARIO, solo como contexto: haz únicamente tu encargo de arriba, sin contradecir sus requisitos ni sus carpetas. Lo que ya exista lo hizo otro agente: mejóralo, no lo rehagas]: «{}»",
+                self.request_excerpt()
+            )
+        })
+    }
+
+    /// Aviso para el primer turno de un agente que escribe: evita que genere un archivo entero
+    /// solo para ver cómo se le rechaza (caro con modelos lentos).
+    pub fn reminder(&self) -> Option<String> {
+        let st = self.state.lock().unwrap();
+        let pending: Vec<&Source> = st.sources.iter().filter(|s| !s.read).collect();
+        (!pending.is_empty()).then(|| {
+            format!(
+                "[FUENTE OBLIGATORIA]: lee {} antes de escribir sobre ello y usa solo datos que aparezcan ahí.",
+                describe(&pending)
+            )
+        })
+    }
+
+    /// Fuentes citadas con un nombre que no existe tal cual en el workspace.
+    pub fn renamed_note(&self) -> Option<String> {
+        let st = self.state.lock().unwrap();
+        let renamed: Vec<&Source> = st.sources.iter().filter(|s| is_renamed(s)).collect();
+        (!renamed.is_empty()).then(|| format!("[Nota del harness: la fuente citada es {}]", describe(&renamed)))
+    }
+
+    /// Registra como leída cualquier fuente que la herramienta haya abierto con éxito.
+    pub fn note_tool(&self, tool: &str, raw_args: &str) {
+        if !matches!(tool, "read_file" | "shell_exec" | "vision_inspect") {
+            return;
+        }
+        let args: Value = serde_json::from_str(raw_args).unwrap_or(Value::Null);
+        let mut st = self.state.lock().unwrap();
+        for s in st.sources.iter_mut().filter(|s| !s.read) {
+            let path = s.path.to_lowercase();
+            s.read = match tool {
+                "shell_exec" => args["command"].as_str().is_some_and(|c| norm(c).contains(&path)),
+                "vision_inspect" => args["target"].as_str().is_some_and(|t| same_path(t, &path)),
+                _ => args["path"].as_str().is_some_and(|t| same_path(t, &path)),
+            };
+        }
+    }
+
+    /// `Some(error)` si la escritura debe esperar a que se lea una fuente citada.
+    pub fn check_write(&self, tool: &str, raw_args: &str, allowed: &[String]) -> Option<String> {
+        // Un agente que no puede leer no podría cumplirla
+        if !matches!(tool, "write_file" | "apply_diff") || !allowed.iter().any(|t| t == "read_file") {
+            return None;
+        }
+        let args: Value = serde_json::from_str(raw_args).unwrap_or(Value::Null);
+        let target = args["path"].as_str().unwrap_or("");
+        let mut st = self.state.lock().unwrap();
+        // El propio archivo que se edita o se crea es el objetivo, no la fuente
+        let pending: Vec<&Source> = st
+            .sources
+            .iter()
+            .filter(|s| !s.read && !same_path(target, &s.path.to_lowercase()) && !same_path(target, &norm(&s.cited)))
+            .collect();
+        if pending.is_empty() {
+            return None;
+        }
+        let what = describe(&pending);
+        if st.blocks >= MAX_BLOCKS {
+            st.written_unread = true;
+            return None;
+        }
+        st.blocks += 1;
+        Some(format!(
+            "[ERROR FUENTE SIN LEER]: el encargo se basa en {} y ningún agente lo ha leído todavía; no se escribió nada. Ábrelo con `read_file` y vuelve a escribir usando solo datos que aparezcan ahí. No inventes comandos, cifras ni enlaces.",
+            what
+        ))
+    }
+
+    /// Advertencia para el reporte si se acabó escribiendo sin leer la fuente.
+    pub fn unread_warning(&self) -> Option<String> {
+        let st = self.state.lock().unwrap();
+        let pending: Vec<&Source> = st.sources.iter().filter(|s| !s.read).collect();
+        (st.written_unread && !pending.is_empty()).then(|| {
+            format!(
+                "[AVISO DEL HARNESS]: se escribió sin leer {}. No des sus datos por verificados.",
+                describe(&pending)
+            )
+        })
+    }
+}
+
+fn is_renamed(s: &Source) -> bool {
+    norm(&s.cited) != s.path.to_lowercase()
+}
+
+fn describe(sources: &[&Source]) -> String {
+    sources
+        .iter()
+        .map(|s| {
+            if is_renamed(s) {
+                format!("`{}` (citado como `{}`)", s.path, s.cited)
+            } else {
+                format!("`{}`", s.path)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// `raw` (relativa o absoluta) apunta a `rel` (relativa al workspace, en minúsculas).
+fn same_path(raw: &str, rel: &str) -> bool {
+    let raw = norm(raw);
+    raw == rel || (Path::new(&raw).is_absolute() && raw.ends_with(&format!("/{}", rel)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn ws(tag: &str, files: &[&str]) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("oai_gate_{}_{}", tag, std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        for f in files {
+            std::fs::write(d.join(f), "x").unwrap();
+        }
+        d
+    }
+    fn tools() -> Vec<String> {
+        vec!["read_file".into(), "write_file".into()]
+    }
+    fn write(g: &SourceGate, path: &str) -> Option<String> {
+        g.check_write("write_file", &json!({ "path": path, "content": "x" }).to_string(), &tools())
+    }
+
+    #[test]
+    fn blocks_until_the_renamed_source_is_read() {
+        let d = ws("ren", &["README.es.md", "otro.md"]);
+        let g = SourceGate::from_request(&d, "requiero que leas su README.md y hagas una página en web/");
+        assert!(g.renamed_note().unwrap().contains("README.es.md"));
+        assert!(write(&g, "web/index.html").unwrap().contains("README.es.md"));
+        g.note_tool("read_file", &json!({ "path": "otro.md" }).to_string());
+        assert!(write(&g, "web/index.html").is_some());
+        let abs = d.join("README.es.md").to_string_lossy().to_string();
+        g.note_tool("read_file", &json!({ "path": abs }).to_string());
+        assert!(write(&g, "web/index.html").is_none());
+        assert!(g.reminder().is_none() && g.unread_warning().is_none());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn does_not_interfere_with_ordinary_edits() {
+        let d = ws("ord", &["a.rs", "SPEC.md"]);
+        // Sin intención de lectura, sin archivo existente, o el citado es el propio objetivo
+        for (goal, target) in [
+            ("arregla el bug de a.rs", "b.rs"),
+            ("lee https://example.com/SPEC.md y crea x.md", "x.md"),
+            ("usa Node.js 20.1 según convenga", "x.js"),
+            ("lee a.rs y corrígelo", "a.rs"),
+        ] {
+            assert!(write(&SourceGate::from_request(&d, goal), target).is_none(), "{}", goal);
+        }
+        let g = SourceGate::from_request(&d, "corrige a.rs según SPEC.md");
+        g.note_tool("shell_exec", r#"{"command":"cat SPEC.md"}"#);
+        assert!(write(&g, "a.rs").is_none());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn yields_after_repeated_blocks_and_warns() {
+        let d = ws("yield", &["SPEC.md"]);
+        let g = SourceGate::from_request(&d, "read SPEC.md and write the page");
+        assert!(write(&g, "p.html").is_some() && write(&g, "p.html").is_some());
+        assert!(g.unread_warning().is_none());
+        assert!(write(&g, "p.html").is_none());
+        assert!(g.unread_warning().unwrap().contains("SPEC.md"));
+        // Quien no tiene read_file no queda bloqueado
+        let g = SourceGate::from_request(&d, "read SPEC.md and write the page");
+        assert!(g.check_write("write_file", r#"{"path":"p"}"#, &["write_file".into()]).is_none());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}

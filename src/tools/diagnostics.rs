@@ -89,13 +89,6 @@ pub async fn run_post_edit_diagnostics(workspace: &Path, file_path: &Path) -> St
             }
         }
         "js" | "mjs" | "cjs" => {
-            if let Some(err) = check_balanced_delimiters(&raw, Lang::CLike) {
-                return format!(
-                    "❌ [Diagnóstico Post-Edición: ERROR JS] {}\n\
-                     👉 Acción requerida: Corrige las llaves/paréntesis desbalanceados.",
-                    err
-                );
-            }
             let path_str = file_path.to_string_lossy().to_string();
             if let Ok(out) = proc::run_args("node", &["--check", &path_str], workspace, CHECK_TIMEOUT).await {
                 if !out.timed_out && out.code.is_some() {
@@ -110,7 +103,11 @@ pub async fn run_post_edit_diagnostics(workspace: &Path, file_path: &Path) -> St
                     return "✅ [Diagnóstico Post-Edición] Sintaxis JavaScript verificada (`node --check` OK).".to_string();
                 }
             }
-            "✅ [Diagnóstico Post-Edición] Delimitadores JavaScript balanceados OK.".to_string()
+            // Sin Node solo queda el conteo, que una regex como `/\(/` puede engañar: aviso, no error
+            match check_balanced_delimiters(&raw, Lang::CLike) {
+                Some(err) => suspicious_delimiters(ext.as_str(), &err),
+                None => "✅ [Diagnóstico Post-Edición] Delimitadores JavaScript balanceados OK.".to_string(),
+            }
         }
         "rs" => match check_balanced_delimiters(&raw, Lang::Rust) {
             Some(err) => format!(
@@ -154,7 +151,10 @@ pub async fn run_post_edit_diagnostics(workspace: &Path, file_path: &Path) -> St
             "✅ [Diagnóstico Post-Edición] Estructura y delimitadores `.go` balanceados correctamente.".to_string()
         }
         "ts" | "tsx" | "jsx" | "c" | "cpp" | "h" | "hpp" | "css" | "java" | "cs" | "kt" => {
-            match check_balanced_delimiters(&raw, Lang::CLike) {
+            let lang = if ext == "css" { Lang::Css } else { Lang::CLike };
+            match check_balanced_delimiters(&raw, lang) {
+                // Regex y apóstrofos en texto JSX dan falsos positivos
+                Some(err) if matches!(ext.as_str(), "ts" | "tsx" | "jsx") => suspicious_delimiters(ext.as_str(), &err),
                 Some(err) => format!(
                     "❌ [Diagnóstico Post-Edición: DELIMITADORES DESBALANCEADOS (.{})] {}\n\
                      👉 Acción requerida: Revisa las líneas editadas con `read_file` y corrige con `apply_diff`.",
@@ -183,6 +183,16 @@ enum Lang {
     Rust,
     Python,
     CLike,
+    /// Como C pero `//` no es comentario (`url(https://…)`).
+    Css,
+}
+
+fn suspicious_delimiters(ext: &str, err: &str) -> String {
+    format!(
+        "⚠️ [Diagnóstico Post-Edición: POSIBLE desbalance (.{})] {}\n\
+         Es un conteo aproximado: compruébalo con el compilador o los tests antes de cambiar nada.",
+        ext, err
+    )
 }
 
 /// Verifica `{}`, `[]` y `()` ignorando comentarios y strings. Conoce las particularidades que
@@ -235,7 +245,7 @@ fn check_balanced_delimiters(src: &str, lang: Lang) -> Option<String> {
             continue;
         }
         if lang != Lang::Python && c == '/' && i + 1 < chars.len() {
-            if chars[i + 1] == '/' {
+            if chars[i + 1] == '/' && lang != Lang::Css {
                 in_line_comment = true;
                 i += 2;
                 continue;

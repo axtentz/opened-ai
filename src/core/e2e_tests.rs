@@ -336,3 +336,375 @@ async fn slot_failure_is_reported_not_silent() {
     let client = LlamaClient::new(cfg.server.clone()).unwrap();
     assert_eq!(client.save_slot("mgr", 0, "m.bin").await, crate::core::client::SlotOutcome::Skipped);
 }
+
+/// Tool call precedida de razonamiento en el campo `field` (o `<think>` en `content` si es "inline").
+fn sse_think_call(field: &str, think: &str, name: &str, args: Value) -> Reply {
+    let delta = if field == "inline" {
+        json!({ "content": format!("<think>\n{}\n</think>\n\n", think) })
+    } else {
+        json!({ field: think })
+    };
+    let Reply::Sse(call) = sse_tool_call(name, args) else { unreachable!() };
+    Reply::Sse(format!("data: {}\n\n{}", json!({ "choices": [{ "delta": delta }] }), call))
+}
+
+fn assistant_msgs(req: &Value) -> Vec<Value> {
+    req["messages"].as_array().unwrap().iter().filter(|m| m["role"] == "assistant").cloned().collect()
+}
+
+const WRITER: &str = "  dev:\n    model: sub\n    max_iterations: 8\n    allowed_tools: [read_file, write_file]\n";
+
+#[tokio::test]
+async fn reasoning_goes_back_in_the_format_each_server_uses() {
+    for field in ["reasoning_content", "reasoning", "inline"] {
+        let (url, mock) = start_mock(vec![
+            sse_think_call(field, "PLAN-1", "read_file", json!({ "path": "a.txt" })),
+            sse_text("Listo"),
+        ])
+        .await;
+        let ws = tmp_ws("think");
+        std::fs::write(ws.join("a.txt"), "hola\n").unwrap();
+        let cfg = config(&url, EXPLORER);
+        let client = LlamaClient::new(cfg.server.clone()).unwrap();
+        run_disposable_subagent(&client, &cfg, &ws, "explorer", "abre a.txt", None).await.unwrap();
+        let reqs = mock.requests.lock().unwrap();
+        let a = &assistant_msgs(&reqs[1])[0];
+        let sent = if field == "inline" { &a["content"] } else { &a[field] };
+        assert!(sent.as_str().unwrap_or("").contains("PLAN-1"), "{}: {}", field, a);
+        assert_eq!(a.to_string().matches("PLAN-1").count(), 1, "{}", a);
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+}
+
+#[tokio::test]
+async fn models_without_reasoning_get_no_extra_field_and_flag_disables_it() {
+    for (think, flag) in [(false, true), (true, false)] {
+        let call = if think {
+            sse_think_call("reasoning_content", "PLAN-1", "read_file", json!({ "path": "a.txt" }))
+        } else {
+            sse_tool_call("read_file", json!({ "path": "a.txt" }))
+        };
+        let (url, mock) = start_mock(vec![call, sse_text("Listo")]).await;
+        let ws = tmp_ws("nothink");
+        std::fs::write(ws.join("a.txt"), "hola\n").unwrap();
+        let mut cfg = config(&url, EXPLORER);
+        cfg.context_budget.return_reasoning = flag;
+        let client = LlamaClient::new(cfg.server.clone()).unwrap();
+        run_disposable_subagent(&client, &cfg, &ws, "explorer", "abre a.txt", None).await.unwrap();
+        let sent = mock.requests.lock().unwrap()[1]["messages"].to_string();
+        assert!(!sent.contains("reasoning") && !sent.contains("PLAN-1"), "{}", sent);
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+}
+
+#[tokio::test]
+async fn server_that_rejects_reasoning_is_retried_without_it_and_remembered() {
+    let read = |p: &str| sse_think_call("reasoning_content", "PLAN", "read_file", json!({ "path": p }));
+    let (url, mock) = start_mock(vec![read("a.txt"), Reply::Status(400), read("b.txt"), sse_text("Listo")]).await;
+    let ws = tmp_ws("reject");
+    std::fs::write(ws.join("a.txt"), "a").unwrap();
+    std::fs::write(ws.join("b.txt"), "b").unwrap();
+    let cfg = config(&url, EXPLORER);
+    let client = LlamaClient::new(cfg.server.clone()).unwrap();
+    let rep = run_disposable_subagent(&client, &cfg, &ws, "explorer", "abre los dos", None).await.unwrap();
+    assert_eq!(rep.status, "COMPLETED");
+    let reqs = mock.requests.lock().unwrap();
+    let has: Vec<bool> = reqs.iter().map(|r| r["messages"].to_string().contains("reasoning_content")).collect();
+    assert_eq!(has, [false, true, false, false]);
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[tokio::test]
+async fn small_window_sheds_old_reasoning_before_tool_results() {
+    let long = "x".repeat(9000);
+    let mut script: Vec<Reply> = ["a", "b", "c"]
+        .iter()
+        .map(|p| sse_think_call("reasoning_content", &format!("PASO-{} {}", p, long), "read_file", json!({ "path": format!("{}.txt", p) })))
+        .collect();
+    script.push(sse_text("Listo"));
+    let (url, mock) = start_mock(script).await;
+    let ws = tmp_ws("small");
+    for p in ["a", "b", "c"] {
+        std::fs::write(ws.join(format!("{}.txt", p)), format!("DATO-{}", p)).unwrap();
+    }
+    let mut cfg = config(&url, EXPLORER);
+    cfg.context_budget.max_context_tokens = 8192;
+    let client = LlamaClient::new(cfg.server.clone()).unwrap();
+    run_disposable_subagent(&client, &cfg, &ws, "explorer", "abre los tres", None).await.unwrap();
+    let last = mock.requests.lock().unwrap()[3]["messages"].to_string();
+    assert!(!last.contains("PASO-a") && last.contains("PASO-c"));
+    assert!(["DATO-a", "DATO-b", "DATO-c"].iter().all(|d| last.contains(d)));
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[tokio::test]
+async fn past_turn_reasoning_is_kept_only_if_configured() {
+    for strip in [true, false] {
+        let (url, mock) = start_mock(vec![sse_text("uno"), sse_text("dos")]).await;
+        let ws = tmp_ws("turns");
+        let mut cfg = config(&url, EXPLORER);
+        cfg.context_budget.strip_historical_thinking = strip;
+        let client = LlamaClient::new(cfg.server.clone()).unwrap();
+        let mut s = crate::core::orchestrator::OrchestratorSession::new(&cfg, &ws);
+        for goal in ["hola", "sigue"] {
+            crate::core::orchestrator::run_orchestrator_with_session(&mut s, &client, &cfg, &ws, goal).await.unwrap();
+        }
+        let sent = mock.requests.lock().unwrap()[1]["messages"].to_string();
+        assert_eq!(sent.contains("pensando"), !strip);
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+}
+
+/// Reproduce la tarea que salió mal: el README citado tiene otro nombre, el manager se salta al
+/// explorador y el desarrollador intenta escribir de memoria.
+#[tokio::test]
+async fn page_about_the_project_cannot_be_written_before_reading_its_readme() {
+    let page = |t: &str| json!({ "path": "web/index.html", "content": t });
+    let (url, mock) = start_mock(vec![
+        sse_tool_call("delegate_subagent", json!({ "agent_name": "dev", "task_brief": "Crea web/index.html con los comandos" })),
+        sse_tool_call("write_file", page("INVENTADO")),
+        sse_tool_call("read_file", json!({ "path": "README.es.md" })),
+        sse_tool_call("write_file", page("oai chat")),
+        sse_text("Página creada"),
+        sse_text("Terminado"),
+    ])
+    .await;
+    let ws = tmp_ws("gate");
+    std::fs::write(ws.join("README.es.md"), "Comando real: oai chat\n").unwrap();
+    let cfg = config(&url, WRITER);
+    let client = LlamaClient::new(cfg.server.clone()).unwrap();
+    run_orchestrator(&client, &cfg, &ws, "lee su README.md y crea una página en web/").await.unwrap();
+    assert_eq!(std::fs::read_to_string(ws.join("web/index.html")).unwrap().trim(), "oai chat");
+    let reqs = mock.requests.lock().unwrap();
+    assert!(reqs[0]["messages"].to_string().contains("README.es.md"), "el manager conoce el nombre real");
+    assert!(reqs[1]["messages"].to_string().contains("FUENTE OBLIGATORIA"));
+    assert!(reqs[2]["messages"].to_string().contains("ERROR FUENTE SIN LEER"));
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[tokio::test]
+async fn stubborn_model_is_not_deadlocked_but_the_report_warns() {
+    let w = |n: u8| sse_tool_call("write_file", json!({ "path": "p.html", "content": format!("v{}", n) }));
+    let (url, _mock) = start_mock(vec![w(1), w(2), w(3), sse_text("Hecho")]).await;
+    let ws = tmp_ws("stubborn");
+    std::fs::write(ws.join("SPEC.md"), "x").unwrap();
+    let cfg = config(&url, WRITER);
+    let client = LlamaClient::new(cfg.server.clone()).unwrap();
+    let rep = run_disposable_subagent(&client, &cfg, &ws, "dev", "crea p.html según SPEC.md", None).await.unwrap();
+    assert_eq!(std::fs::read_to_string(ws.join("p.html")).unwrap().trim(), "v3");
+    assert!(rep.summary_deliverable.contains("AVISO DEL HARNESS"), "{}", rep.summary_deliverable);
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[tokio::test]
+async fn roles_alternate_for_strict_chat_templates() {
+    let (url, mock) = start_mock(vec![
+        sse_text(r#"<tool_call>{"name":"read_file","arguments":{"path":"a.txt"#),
+        sse_text("Listo"),
+        sse_text("Listo otra vez"),
+    ])
+    .await;
+    let ws = tmp_ws("roles");
+    let cfg = config(&url, EXPLORER);
+    let client = LlamaClient::new(cfg.server.clone()).unwrap();
+    let mut s = crate::core::orchestrator::OrchestratorSession::new(&cfg, &ws);
+    s.messages.push(crate::core::client::ChatMessage::user("[MEMORIA COMPACTADA] - x"));
+    for goal in ["uno", "dos"] {
+        crate::core::orchestrator::run_orchestrator_with_session(&mut s, &client, &cfg, &ws, goal).await.unwrap();
+    }
+    for r in mock.requests.lock().unwrap().iter() {
+        let roles: Vec<&str> = r["messages"].as_array().unwrap().iter().map(|m| m["role"].as_str().unwrap()).collect();
+        assert!(roles.windows(2).all(|w| w[0] != w[1]), "{:?}", roles);
+    }
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+/// Servidor MCP mínimo (Node): saluda, pide `ping` y ofrece una herramienta que falla a voluntad.
+const FAKE_MCP: &str = r#"
+const rl=require('readline').createInterface({input:process.stdin});const out=o=>console.log(JSON.stringify({jsonrpc:'2.0',...o}));
+rl.on('line',l=>{const m=JSON.parse(l);if(m.id===undefined||!m.method)return;
+if(m.method==='initialize'){console.log('ruido');out({id:'p',method:'ping'});out({id:m.id,result:{protocolVersion:'2025-06-18',capabilities:{}}})}
+else if(m.method==='tools/list')out({id:m.id,result:{tools:[{name:'abrir',description:'Abre',inputSchema:{type:'object',properties:{url:{type:'string'}}}},{name:'otra',inputSchema:{type:'object'}}]}});
+else out({id:m.id,result:{isError:m.params.arguments.url==='mal',content:[{type:'text',text:'pid='+process.pid+' '+m.params.arguments.url}]}})});
+"#;
+
+const E2E: &str = r#"
+  probador:
+    model: m
+    max_iterations: 6
+    system_prompt: "probador"
+    allowed_tools: ["mcp:web"]
+"#;
+
+fn with_mcp(url: &str, server: &str) -> HarnessConfig {
+    let mut cfg = config(url, E2E);
+    cfg.mcp_servers.insert("web".into(), serde_yaml::from_str(server).unwrap());
+    cfg.validate().unwrap();
+    cfg
+}
+
+#[tokio::test]
+async fn mcp_tools_reach_the_model_run_and_die_with_the_agent() {
+    if crate::tools::mcp_client::resolve_program("node").is_none() {
+        eprintln!("sin node: prueba omitida");
+        return;
+    }
+    let ws = tmp_ws("mcp");
+    std::fs::write(ws.join("srv.js"), FAKE_MCP).unwrap();
+    let (url, mock) = start_mock(vec![
+        sse_tool_call("mcp__web__abrir", json!({"url": "bien"})),
+        sse_tool_call("mcp__web__abrir", json!({"url": "mal"})),
+        sse_tool_call("mcp__web__otra", json!({})),
+        sse_text("Listo"),
+    ])
+    .await;
+    let cfg = with_mcp(&url, "{command: node, args: [srv.js], tools: [abrir], auto_approve: true}");
+    let client = LlamaClient::new(cfg.server.clone()).unwrap();
+    let r = run_disposable_subagent(&client, &cfg, &ws, "probador", "prueba", None).await.unwrap();
+    assert_eq!(r.status, "COMPLETED");
+    let reqs = mock.requests.lock().unwrap().clone();
+    let tools: Vec<&str> = reqs[0]["tools"].as_array().unwrap().iter().filter_map(|t| t["function"]["name"].as_str()).collect();
+    assert_eq!(tools, ["mcp__web__abrir"]);
+    let results: Vec<String> = reqs[3]["messages"].as_array().unwrap().iter()
+        .filter(|m| m["role"] == "tool").map(|m| m["content"].as_str().unwrap().to_string()).collect();
+    assert!(results[0].contains(" bien") && !results[0].starts_with("[ERROR"), "{:?}", results);
+    assert!(results[1].starts_with("[ERROR MCP"), "{:?}", results);
+    assert!(results[2].contains("no está"), "{:?}", results);
+    // El servidor no sobrevive al subagente
+    let pid: u32 = results[0].split("pid=").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
+    let mut sys = sysinfo::System::new().unwrap();
+    let p = sysinfo::Pid::from_u32(pid);
+    for _ in 0..40 {
+        sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[p]), true);
+        if sys.process(p).is_none() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(sys.process(p).is_none(), "el servidor MCP sigue vivo");
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[tokio::test]
+async fn a_missing_mcp_server_is_told_to_the_agent() {
+    let ws = tmp_ws("mcp_no");
+    let (url, mock) = start_mock(vec![sse_text("No pude probarlo")]).await;
+    let cfg = with_mcp(&url, "{command: no-existe-este-programa}");
+    let client = LlamaClient::new(cfg.server.clone()).unwrap();
+    run_disposable_subagent(&client, &cfg, &ws, "probador", "prueba", None).await.unwrap();
+    let first = mock.requests.lock().unwrap()[0].to_string();
+    assert!(first.contains("HERRAMIENTAS MCP NO DISPONIBLES"), "{}", first);
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+const EDITOR: &str = r#"
+  dev:
+    model: m
+    max_iterations: 8
+    system_prompt: "dev"
+    allowed_tools: [read_file, write_file, apply_diff]
+"#;
+
+#[tokio::test]
+async fn existing_files_are_not_overwritten_blindly_and_do_not_modify_still_verifies() {
+    let ws = tmp_ws("ciego");
+    std::fs::write(ws.join("a.txt"), "original\n").unwrap();
+    let write = || sse_tool_call("write_file", json!({"path": "a.txt", "content": "nuevo\n"}));
+    let (url, mock) = start_mock(vec![write(), sse_tool_call("read_file", json!({"path": "a.txt"})), write(), sse_text("Hecho")]).await;
+    let mut cfg = config(&url, EDITOR);
+    cfg.verify_command = Some("exit 0".into());
+    let client = LlamaClient::new(cfg.server.clone()).unwrap();
+    let r = run_disposable_subagent(&client, &cfg, &ws, "dev", "Corrige a.txt; no modifiques los tests", None).await.unwrap();
+    assert_eq!(r.status, "COMPLETED_VERIFIED");
+    assert!(mock.requests.lock().unwrap()[1].to_string().contains("SOBRESCRITURA A CIEGAS"));
+    assert_eq!(std::fs::read_to_string(ws.join("a.txt")).unwrap(), "nuevo\n");
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[tokio::test]
+async fn an_empty_answer_is_not_a_completed_task() {
+    let ws = tmp_ws("vacia");
+    let (url, _mock) = start_mock(vec![sse_text(""), sse_text("")]).await;
+    let cfg = config(&url, EXPLORER);
+    let client = LlamaClient::new(cfg.server.clone()).unwrap();
+    let r = run_disposable_subagent(&client, &cfg, &ws, "explorer", "mira", None).await.unwrap();
+    assert_eq!(r.status, "INCOMPLETE");
+    assert!(!r.is_progress());
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+const DEV: &str = "  dev:\n    model: sub\n    max_iterations: 4\n    allowed_tools: [read_file, write_file]\n    system_prompt: \"Edita.\"\n";
+
+fn last_user_text(req: &Value) -> String {
+    req["messages"].as_array().unwrap().iter().rev().find(|m| m["role"] == "user").unwrap()["content"].as_str().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn repeated_reviews_send_the_manager_back_to_the_request() {
+    let delegate = |who: &str, n: usize| sse_tool_call("delegate_subagent", json!({ "agent_name": who, "task_brief": format!("encargo {}", n) }));
+    let mut script = vec![delegate("dev", 0), sse_tool_call("write_file", json!({ "path": "web/a.html", "content": "<p>x</p>" })), sse_text("escrito")];
+    for n in 1..=3 {
+        script.push(delegate("explorer", n));
+        script.push(sse_text("revisado"));
+    }
+    script.push(sse_text("Informe final"));
+    let (url, mock) = start_mock(script).await;
+    let ws = tmp_ws("reviews");
+    let cfg = config(&url, &format!("{}{}", EXPLORER, DEV));
+    let client = LlamaClient::new(cfg.server.clone()).unwrap();
+    let sum = run_orchestrator(&client, &cfg, &ws, "haz una página interactiva en web/").await.unwrap();
+    assert!(sum.completed && sum.final_response.contains("Informe final"));
+    let reqs = mock.requests.lock().unwrap();
+    let dev = last_user_text(&reqs[1]);
+    assert!(dev.contains("PETICIÓN ORIGINAL") && dev.contains("página interactiva en web/"), "{}", dev);
+    // Quien solo revisa no recibe la petición: un modelo pequeño la tomaba como encargo propio.
+    let reviewer = last_user_text(reqs.iter().find(|r| r.to_string().contains("Explora.")).unwrap());
+    assert!(!reviewer.contains("página interactiva en web/") && reviewer.contains("TU PAPEL"), "{}", reviewer);
+    let with_control = reqs.iter().filter(|r| r.to_string().contains("CONTROL DE CIERRE")).count();
+    assert_eq!(with_control, 1, "solo tras la tercera revisión");
+    assert!(reqs.last().unwrap().to_string().contains("van 3 revisiones"));
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[tokio::test]
+async fn running_out_of_time_ends_with_a_report() {
+    use crate::core::source_gate::SourceGate;
+    let ws = tmp_ws("time");
+    assert!(!SourceGate::from_request(&ws, "x").time_is_up());
+    assert!(!SourceGate::from_request(&ws, "x").with_minutes(5).time_is_up());
+    // Un subagente al que se le acabó el tiempo no abre pasos nuevos: solo resume
+    let (url, mock) = start_mock(vec![sse_text("Resumen: hecho A, falta B")]).await;
+    let cfg = config(&url, EXPLORER);
+    let client = LlamaClient::new(cfg.server.clone()).unwrap();
+    let gate = SourceGate::from_request(&ws, "pide algo").already_closing();
+    let rep = crate::core::subagent::run_subagent_with_sources(&client, &cfg, &ws, "explorer", "mira", None, &gate).await.unwrap();
+    assert_eq!(rep.status, "TIME_LIMIT");
+    assert!(rep.summary_deliverable.contains("falta B") && !rep.is_progress());
+    assert!(mock.requests.lock().unwrap()[0]["tools"].is_null());
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[tokio::test]
+async fn a_reviewer_that_rewrites_a_file_from_the_shell_is_reported() {
+    let ws = tmp_ws("revisor");
+    let git = |args: &[&str]| assert!(std::process::Command::new("git").args(args).current_dir(&ws).output().unwrap().status.success());
+    git(&["init", "-q"]);
+    git(&["config", "user.email", "t@e.com"]);
+    git(&["config", "user.name", "T"]);
+    std::fs::write(ws.join("index.html"), "buena\n").unwrap();
+    let agents = "  revisor:\n    model: sub\n    max_iterations: 4\n    allowed_tools: [read_file, shell_exec]\n    system_prompt: \"Revisa.\"\n";
+    for (command, altered) in [("echo otra > index.html", true), ("echo nota > nuevo.txt", false)] {
+        std::fs::write(ws.join("index.html"), "buena\n").unwrap();
+        let (url, _mock) = start_mock(vec![sse_tool_call("shell_exec", json!({ "command": command })), sse_text("Todo bien")]).await;
+        let mut cfg = config(&url, agents);
+        cfg.context_budget.auto_git_checkpoint = true;
+        cfg.permissions.mode = "yolo".into();
+        let client = LlamaClient::new(cfg.server.clone()).unwrap();
+        let r = run_disposable_subagent(&client, &cfg, &ws, "revisor", "revisa index.html", None).await.unwrap();
+        assert_eq!(std::fs::read(ws.join("index.html")).unwrap() != b"buena\n", altered, "el comando no se ejecutó como se esperaba");
+        let warned = r.summary_deliverable.contains("AVISO DEL HARNESS") && r.summary_deliverable.contains("index.html") && r.summary_deliverable.contains("git_rollback");
+        assert_eq!(warned, altered, "{}", r.summary_deliverable);
+    }
+    assert!(ws.join("nuevo.txt").exists());
+    let _ = std::fs::remove_dir_all(&ws);
+}

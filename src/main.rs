@@ -52,7 +52,7 @@ struct Cli {
     #[arg(short, long, global = true)]
     server: Option<String>,
 
-    /// Modo de permisos: auto (pregunta lo peligroso) | ask | read_only | yolo
+    /// Modo de permisos: ask (por defecto: pregunta cada comando) | auto (trabaja solo, pregunta lo riesgoso) | ask_all | read_only | yolo
     #[arg(long, global = true)]
     permissions: Option<String>,
 
@@ -84,6 +84,9 @@ enum Commands {
     Run {
         /// Instrucción u objetivo para el TI Manager
         goal: String,
+        /// Tiempo máximo: al acercarse, cierra con un informe de lo hecho y lo pendiente (0 = sin límite)
+        #[arg(long)]
+        max_minutes: Option<u64>,
     },
     /// Invoca directamente un subagente con contexto desechable
     Subagent {
@@ -92,10 +95,11 @@ enum Commands {
     },
     /// Búsqueda web comprimida o extracción de Markdown de una URL
     WebRag { query_or_url: String },
-    /// Captura con Chrome/Edge headless + auditoría DOM + visión multimodal
+    /// Mide una página en Chrome/Edge/Chromium headless (viewport emulado) + captura + visión multimodal
     Vision {
         target: String,
-        #[arg(long, default_value = "desktop")]
+        /// Viewport de `vision.viewports` (mobile, tablet, desktop…) o `ANCHOxALTO`. Vacío = `vision.default_viewport`
+        #[arg(long, default_value = "")]
         viewport: String,
         #[arg(long)]
         prompt: Option<String>,
@@ -216,7 +220,7 @@ async fn main() -> Result<()> {
     } else if let Some(m) = cli.permissions.as_deref() {
         PermissionMode::parse(m).ok_or_else(|| anyhow::anyhow!("--permissions inválido: {}", m))?
     } else {
-        PermissionMode::parse(&config.permissions.mode).unwrap_or(PermissionMode::Auto)
+        PermissionMode::parse(&config.permissions.mode).unwrap_or(PermissionMode::Ask)
     };
     sandbox::set_mode(mode);
     sandbox::configure_rules(&config.permissions.deny_commands, &config.permissions.ask_commands);
@@ -228,6 +232,27 @@ async fn main() -> Result<()> {
     if matches!(cli.command, Commands::Run { .. } | Commands::Subagent { .. }) && std::io::stdin().is_terminal() {
         tui_hud::set_interactive_clarify_enabled(true);
         sandbox::set_approver(Some(interactive_approver()));
+    }
+
+    // En `chat` no: ahí la persona puede pedir abrir un programa y querer que siga al salir
+    if matches!(
+        cli.command,
+        Commands::Run { .. } | Commands::Subagent { .. } | Commands::Mcp | Commands::Acp | Commands::Serve { .. }
+    ) {
+        tools::proc::tie_children_to_this_process();
+    }
+
+    // Sin nadie que responda, el modo por defecto deniega todos los comandos: mejor avisar antes
+    let unattended = match cli.command {
+        Commands::Run { .. } | Commands::Subagent { .. } => !std::io::stdin().is_terminal(),
+        Commands::Mcp | Commands::Serve { .. } => true,
+        _ => false,
+    };
+    if unattended && mode.asks_every_command() {
+        eprintln!(
+            "[oai] Modo `{}` sin usuario que apruebe: los comandos de los agentes se denegarán. Usa `--permissions auto` para que trabajen solos y solo se deniegue lo riesgoso.",
+            mode.label()
+        );
     }
 
     match cli.command {
@@ -269,7 +294,7 @@ async fn main() -> Result<()> {
                 config.loaded_from.as_ref().map(|p| p.display().to_string()).unwrap_or_default()
             );
             println!("Workspace:   {} ({})", workspace.display(), if trusted { "confiable" } else { "no confiable" });
-            println!("Permisos:    {}", mode.label());
+            println!("Permisos:    {} — {}", mode.label(), mode.describe());
             let (sys_tk, tools_tk) = agent_prompt_tokens(&config, &workspace, "ti_manager");
             println!(
                 "TI Manager:  prompt base ≈ {} tk de {} ({:.1}%)",
@@ -277,6 +302,19 @@ async fn main() -> Result<()> {
                 config.context_budget.max_context_tokens,
                 (sys_tk + tools_tk) as f64 * 100.0 / config.context_budget.max_context_tokens.max(1) as f64
             );
+            println!(
+                "Buscador:    {}",
+                match config.web.searxng() {
+                    Some(u) => tools::web_rag::searxng_status(&u).await,
+                    None => "fuentes públicas (sin SearXNG configurado)".to_string(),
+                }
+            );
+            let mut servers: Vec<_> = config.mcp_servers.iter().collect();
+            servers.sort_by_key(|(n, _)| (*n).clone());
+            for (name, s) in servers {
+                let found = tools::mcp_client::resolve_program(&s.command).is_some();
+                println!("MCP:         {} · `{}` {}", name, s.command, if found { "encontrado" } else { "NO está en el PATH" });
+            }
             println!("Servidor:    {}", config.server.base_url);
             let client = LlamaClient::new(config.server.clone())?;
             match client.list_models().await {
@@ -300,16 +338,25 @@ async fn main() -> Result<()> {
                 Err(e) => println!("[WARN] Servidor no disponible en {}: {}", config.server.base_url, e),
             }
         }
-        Commands::Run { goal } => {
+        Commands::Run { goal, max_minutes } => {
+            let mut config = config.clone();
+            if let Some(m) = max_minutes {
+                config.context_budget.max_minutes = m;
+            }
             let client = LlamaClient::new(config.server.clone())?;
             let summary = run_orchestrator(&client, &config, &workspace, &goal).await?;
             println!("\n{}", summary.final_response);
+            if !summary.completed {
+                stop_background(&workspace);
+                std::process::exit(2);
+            }
         }
         Commands::Subagent { agent_name, task } => {
             let client = LlamaClient::new(config.server.clone())?;
             let report = run_disposable_subagent(&client, &config, &workspace, &agent_name, &task, None).await?;
             println!("\n{}", report.to_compact_prompt_block());
             if !report.is_progress() {
+                stop_background(&workspace);
                 std::process::exit(2);
             }
         }
@@ -319,14 +366,18 @@ async fn main() -> Result<()> {
             } else {
                 json!({ "query": query_or_url, "max_chars": 4000 })
             };
-            println!("{}", tool_web_rag(&args, &config.permissions.allowed_private_hosts).await);
+            println!("{}", tool_web_rag(&args, &config.permissions.allowed_private_hosts, &config.web).await);
         }
         Commands::Vision { target, viewport, prompt } => {
             let mut args = json!({ "target": target, "viewport": viewport });
             if let Some(p) = prompt {
                 args["prompt"] = json!(p);
             }
-            println!("{}", tool_vision_inspect(&args, &workspace, &config.server, None).await);
+            let fallback_model = config.agents.get("frontend_inspector").map(|a| a.model.as_str());
+            println!(
+                "{}",
+                tool_vision_inspect(&args, &workspace, &config.server, &config.vision, fallback_model, None).await
+            );
         }
         Commands::Undo { target, list } => {
             if list {
@@ -349,5 +400,14 @@ async fn main() -> Result<()> {
         Commands::Serve { host, port } => run_openai_proxy_server(&config, &workspace, &host, port).await?,
     }
 
+    stop_background(&workspace);
     Ok(())
+}
+
+/// Los servidores que un agente dejó en marcha con `bg_start` terminan con el comando.
+fn stop_background(workspace: &std::path::Path) {
+    let n = tools::bg_process::kill_session_processes(workspace);
+    if n > 0 {
+        eprintln!("{} proceso(s) en background detenido(s).", n);
+    }
 }

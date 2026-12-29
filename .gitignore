@@ -41,3 +41,7 @@ Thumbs.db
 
 
 MEMORY.md
+
+# Python helpers
+__pycache__/
+/bench/results/
