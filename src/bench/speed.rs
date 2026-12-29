@@ -192,7 +192,7 @@ async fn run(p: &Probe<'_>, model: &str, r: &mut SpeedResult) -> Result<usize> {
     r.cold_prefill_tps = cold
         .timings
         .prompt_per_second()
-        .or_else(|| (cold_secs > 0.0).then(|| cold.prompt_tokens as f64 / cold_secs));
+        .or_else(|| (cold_secs > 0.0).then_some(cold.prompt_tokens as f64 / cold_secs));
 
     // 3) Mismo prefijo + turno nuevo: prefill en caliente y generación
     messages.push(ChatMessage::assistant("Reviso primero el archivo de tarifas."));
@@ -223,7 +223,7 @@ async fn run(p: &Probe<'_>, model: &str, r: &mut SpeedResult) -> Result<usize> {
         (Some(n), Some(ms)) if n > 0 && ms > 0.0 => Some(n as f64 * 1000.0 / ms),
         _ => {
             let gen_ms = warm.elapsed_ms.saturating_sub(warm.first_token_ms.unwrap_or(0)) as f64;
-            (warm.completion_tokens > 1 && gen_ms > 0.0).then(|| warm.completion_tokens as f64 * 1000.0 / gen_ms)
+            (warm.completion_tokens > 1 && gen_ms > 0.0).then_some(warm.completion_tokens as f64 * 1000.0 / gen_ms)
         }
     };
     Ok(added)
