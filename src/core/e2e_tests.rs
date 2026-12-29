@@ -921,3 +921,37 @@ async fn what_was_read_travels_with_the_assignment_and_missing_files_are_noticed
     assert!(report.contains("Estado: INCOMPLETE") && report.contains("no existe x.txt"), "{}", report);
     let _ = std::fs::remove_dir_all(&ws);
 }
+
+#[tokio::test]
+async fn long_work_is_handed_over_and_short_work_is_not() {
+    let ws = tmp_ws("larga");
+    for n in ["a.txt", "b.txt", "c.txt"] {
+        std::fs::write(ws.join(n), format!("{} linea de datos\n", n).repeat(250)).unwrap();
+    }
+    std::fs::write(ws.join("corto.txt"), "detalle\n").unwrap();
+    let read = |p: &str| sse_tool_call("read_file", json!({ "path": p }));
+    let (url, mock) = start_mock(vec![
+        read("a.txt"),
+        read("b.txt"),
+        // Pasado el límite: lo grande se rechaza, un detalle corto no
+        read("c.txt"),
+        read("corto.txt"),
+        sse_tool_call("delegate_subagent", json!({ "agent_name": "explorer", "task_brief": "resume c.txt" })),
+        sse_text("c.txt son datos"),
+        sse_text("Informe"),
+    ])
+    .await;
+    let mut cfg = config(&url, &format!("{}{}", EXPLORER, DEV));
+    cfg.autonomy = "direct".into();
+    cfg.context_budget.delegate_above_tokens = Some(3000);
+    let client = LlamaClient::new(cfg.server.clone()).unwrap();
+    let sum = run_orchestrator(&client, &cfg, &ws, "resume los datos").await.unwrap();
+    assert!(sum.completed && sum.subagents_invoked == 1);
+    let reqs = mock.requests.lock().unwrap();
+    let last_tool = |i: usize| reqs[i]["messages"].as_array().unwrap().iter().rev().find(|m| m["role"] == "tool").unwrap()["content"].to_string();
+    assert!(!last_tool(2).contains("TAREA LARGA"), "la lectura que cruza el límite no se tira");
+    let refused = last_tool(3);
+    assert!(refused.contains("TAREA LARGA") && refused.contains("`explorer`") && refused.contains("`dev`"), "{}", refused);
+    assert!(last_tool(4).contains("detalle"));
+    let _ = std::fs::remove_dir_all(&ws);
+}

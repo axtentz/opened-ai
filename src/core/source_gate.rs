@@ -237,6 +237,12 @@ impl SourceGate {
         })
     }
 
+    /// Bytes de los archivos que la petición manda leer.
+    pub fn cited_bytes(&self, workspace: &Path) -> u64 {
+        let st = self.state.lock().unwrap();
+        st.sources.iter().filter_map(|s| std::fs::metadata(workspace.join(&s.path)).ok()).map(|m| m.len()).sum()
+    }
+
     /// Fuentes citadas con un nombre que no existe tal cual en el workspace.
     pub fn renamed_note(&self) -> Option<String> {
         let st = self.state.lock().unwrap();

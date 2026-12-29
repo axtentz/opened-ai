@@ -258,7 +258,7 @@ pub async fn run_subagent_with_sources(
     }
     // A un modelo capaz no se le corta el trabajo a medias: más respuesta y menos frenos
     let context = runner.effective_context(&agent_cfg.model).await;
-    runner.direct = autonomy::is_direct(client, config, &agent_cfg.model, context).await;
+    runner.direct = autonomy::decide(client, config, &agent_cfg.model, context).await.trusted;
     let direct = runner.direct;
     let max_steps = agent_cfg.max_iterations.saturating_mul(STEP_ROOM);
     let params = LlmParams {

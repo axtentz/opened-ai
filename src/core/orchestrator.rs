@@ -39,7 +39,8 @@ const DIRECT_PROMPT: &str = "Eres el agente principal de Opened-AI. Resuelve tú
 - Cumple todo lo que pide y nada que no pida. Decide tú el orden: no hacen falta planes ni documentos intermedios.
 - Archivo largo: primera parte con `write_file` y el resto con `append_file`. Cambios puntuales: `apply_diff`.
 - Prueba lo que hagas cuando se pueda ejecutar. Al terminar, el programa abre las páginas HTML que hayas escrito y te devuelve los fallos concretos que encuentre: no hace falta que montes esa revisión.
-- `delegate_subagent` es opcional: solo para una parte grande e independiente, o que necesite otro rol (investigar a fondo en la web, recorrer un flujo en un navegador real, auditar seguridad). El subagente no ve esta conversación: dale rutas y datos exactos.
+- Lo corto hazlo tú. Lo largo (leer mucho, un archivo muy extenso, un refactor, unir varios módulos) decídelo tú y encárgalo por piezas con `delegate_subagent`: qué archivos, qué nombres y formatos exactos. También si hace falta otro rol (investigar en la web, navegador real, seguridad). El programa le pasa la petición y los archivos ya leídos que menciones.
+- Si un encargo falla o queda a medias, sigue con el mismo subagente usando `resume`, no con otro nuevo.
 - Si una guía te sirve de verdad para esta tarea, ábrela con `load_skill`; si no, sigue sin ella.
 - Acaba con un resumen breve: qué hiciste y dónde, qué comprobaste y qué quedó sin comprobar.";
 
@@ -249,6 +250,87 @@ impl Stop {
     }
 }
 
+/// Lleva la cuenta de lo que el agente principal lee y escribe por sí mismo. Pasado el límite, encarga el
+/// resto: es una medida, no una opinión, y nunca tira trabajo ya generado.
+struct OwnWork {
+    used: usize,
+    limit: usize,
+    refused: usize,
+    told: bool,
+    /// Quién puede leer y quién puede editar en esta configuración.
+    advice: String,
+}
+
+/// Lecturas rechazadas antes de ceder: insistir con quien no consigue delegar solo gasta tiempo.
+const MAX_READS_REFUSED: usize = 2;
+
+impl OwnWork {
+    fn new(config: &HarnessConfig, limit: usize) -> Self {
+        let can = |n: &str, t: &str| config.agents.get(n).is_some_and(|a| a.allowed_tools.iter().any(|x| x == t));
+        let mut names: Vec<&str> = config.agents.keys().map(String::as_str).filter(|n| *n != "ti_manager").collect();
+        names.sort();
+        let pick = |usual: &'static str, fits: &dyn Fn(&str) -> bool| {
+            Some(usual).filter(|n| fits(n)).or_else(|| names.iter().copied().find(|n| fits(n))).map(str::to_string)
+        };
+        let reader = pick("explorer", &|n| can(n, "read_file") && !can(n, "write_file") && !can(n, "apply_diff"));
+        let editor = pick("semi_sr_dev", &|n| can(n, "write_file") || can(n, "apply_diff"));
+        let who: Vec<String> = [(reader, "leer y resumir"), (editor, "crear o cambiar archivos")]
+            .into_iter()
+            .filter_map(|(n, what)| n.map(|n| format!("{}: `{}`", what, n)))
+            .collect();
+        let limit = if who.is_empty() { usize::MAX } else { limit };
+        Self { used: 0, limit, refused: 0, told: false, advice: who.join("; ") }
+    }
+
+    fn message(&self) -> String {
+        format!(
+            "[TAREA LARGA]: ya leíste y escribiste unos {} tokens en esta petición. Encarga lo que falte con `delegate_subagent` ({}), una pieza por encargo y nombrando los archivos que necesita: el programa le pasa los que ya leíste. Para un detalle, lee un rango corto de líneas. Si solo queda responder, responde.",
+            self.used, self.advice
+        )
+    }
+
+    /// `Some(aviso)` si esta lectura debe hacerla otro. Un detalle corto siempre se permite.
+    fn refuse_read(&mut self, workspace: &Path, tool: &str, raw_args: &str) -> Option<String> {
+        if self.used < self.limit || self.refused >= MAX_READS_REFUSED || !matches!(tool, "read_file" | "web_rag") {
+            return None;
+        }
+        let args: serde_json::Value = serde_json::from_str(raw_args).unwrap_or_default();
+        let cost = if tool == "web_rag" {
+            usize::MAX
+        } else {
+            let size = args["path"].as_str().and_then(|p| fs::metadata(workspace.join(p)).ok()).map_or(0, |m| m.len() as usize * 10 / 32);
+            match (args["start_line"].as_u64(), args["end_line"].as_u64()) {
+                (Some(a), Some(b)) if b >= a => size.min((b - a + 1) as usize * 12),
+                _ => size,
+            }
+        };
+        if cost <= self.limit / 8 {
+            return None;
+        }
+        self.refused += 1;
+        Some(self.message())
+    }
+
+    /// Suma lo hecho y devuelve el aviso la primera vez que se pasa del límite escribiendo.
+    fn add(&mut self, tool: &str, raw_args: &str, output: &str) -> Option<String> {
+        let wrote = is_edit_tool(tool);
+        if wrote {
+            self.used += raw_args.len() * 10 / 32;
+        } else if matches!(tool, "read_file" | "web_rag" | "search_code") {
+            self.used += output.len() * 10 / 32;
+        }
+        if !wrote || self.used < self.limit || self.told {
+            return None;
+        }
+        self.told = true;
+        Some(self.message())
+    }
+
+    fn delegated(&mut self) {
+        (self.used, self.refused, self.told) = (0, 0, false);
+    }
+}
+
 #[derive(Default)]
 struct Findings {
     broken: Vec<String>,
@@ -430,15 +512,24 @@ pub async fn run_orchestrator_with_session(
     for note in [sources.renamed_note(), sources.missing_note()].into_iter().flatten() {
         goal_msg.push_str(&format!("\n\n{}", note));
     }
-    session.messages.push(ChatMessage::user(goal_msg));
-
     let mut runner = AgentRunner::new(client, config, workspace, "ti_manager", mgr_cfg.allowed_tools.clone(), 0);
     runner.sources = Some(&sources);
     let context = runner.effective_context(&mgr_cfg.model).await;
-    let direct = autonomy::is_direct(client, config, &mgr_cfg.model, context).await;
-    runner.direct = direct;
+    let mode = autonomy::decide(client, config, &mgr_cfg.model, context).await;
+    let direct = mode.hands_on;
+    runner.direct = mode.trusted;
     let allowed = if direct { direct_tools(config, &mgr_cfg.allowed_tools) } else { mgr_cfg.allowed_tools.clone() };
     runner.allowed = allowed.clone();
+    let delegates = direct && allowed.iter().any(|t| t == "delegate_subagent");
+    let mut own = OwnWork::new(config, if delegates { autonomy::own_work_limit(config, context) } else { usize::MAX });
+    let cited = sources.cited_bytes(workspace) as usize * 10 / 32;
+    if cited > own.limit {
+        goal_msg.push_str(&format!(
+            "\n\n[Nota del harness: los archivos citados suman unos {} tokens, es una tarea larga. No los leas enteros tú: encarga las lecturas y las piezas ({}) y quédate con el plano y las decisiones.]",
+            cited, own.advice
+        ));
+    }
+    session.messages.push(ChatMessage::user(goal_msg));
     // El mismo historial puede venir de otro modelo o de otro modo
     session.messages[0] =
         ChatMessage::system(if direct { build_direct_system_prompt(config, workspace) } else { build_manager_system_prompt(config, workspace) });
@@ -657,6 +748,7 @@ pub async fn run_orchestrator_with_session(
                         total_ephemeral_tokens_saved += report.ephemeral_tokens_discarded;
                         tui_hud::add_saved_kv(report.ephemeral_tokens_discarded, 1);
                         let progress = report.is_progress();
+                        own.delegated();
                         if progress {
                             runner.loop_guard.note_progress();
                         }
@@ -729,7 +821,16 @@ pub async fn run_orchestrator_with_session(
                 checkpointed = true;
                 create_git_checkpoint(workspace, "pre-ti_manager").await;
             }
-            let out = runner.run_tool(tc, &format!("turno {}", turn_tag)).await;
+            // En la corrección final ya se sabe qué falla: no se manda a otro a mirarlo
+            if let Some(msg) = own.refuse_read(workspace, tool_name, &tc.function.arguments).filter(|_| fix_rounds == 0) {
+                tui_hud::push_notice(0, false, "📐 Tarea larga: el resto se encarga a subagentes.");
+                session.messages.push(ChatMessage::tool_result(&tc.id, tool_name, msg));
+                continue;
+            }
+            let mut out = runner.run_tool(tc, &format!("turno {}", turn_tag)).await;
+            if let Some(msg) = own.add(tool_name, &tc.function.arguments, &out.text).filter(|_| out.ok && fix_rounds == 0) {
+                out.text.push_str(&format!("\n\n{}", msg));
+            }
             if out.ok && is_edit_tool(tool_name) {
                 edits_made += 1;
             }

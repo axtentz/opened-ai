@@ -200,6 +200,10 @@ pub struct ContextBudgetConfig {
     /// nuevo y el manager entrega un informe con lo hecho y lo pendiente. CLI: `oai run --max-minutes`.
     #[serde(default)]
     pub max_minutes: Option<u64>,
+    /// Tokens leídos y escritos por el agente principal en una petición a partir de los cuales encarga el
+    /// resto a subagentes. Sin valor: un cuarto del contexto, 8000 como máximo. `0` = nunca se le exige.
+    #[serde(default)]
+    pub delegate_above_tokens: Option<usize>,
 }
 
 /// Sin un humano que pueda detenerla, una petición necesita un final. Holgado: en CPU todo tarda.
@@ -224,6 +228,7 @@ impl Default for ContextBudgetConfig {
             auto_git_checkpoint: true,
             trace: true,
             max_minutes: None,
+            delegate_above_tokens: None,
         }
     }
 }

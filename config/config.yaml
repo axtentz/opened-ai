@@ -18,9 +18,9 @@ server:
   # Usar persistencia de KV Cache (/slots/0?action=save|restore) para el TI Manager
   enable_slot_caching: true
 
-# Cuánta guía reciben los modelos: `auto` decide por modelo (más de 16B y contexto de 24K o más:
-# el agente principal lee, escribe y prueba solo; más pequeño: delega encargos cortos con controles).
-# `direct` o `guided` lo fijan para todos.
+# Quién hace el trabajo. `auto`: el agente principal hace lo corto y encarga siempre lo largo; los modelos
+# de hasta 16B conservan los controles contra invenciones. Con menos de 12K de contexto o menos de 3B,
+# solo coordina. `direct` quita esos controles y `guided` hace que delegue todo.
 autonomy: auto
 
 context_budget:
@@ -44,6 +44,9 @@ context_budget:
   # Minutos por petición (0 = sin límite). Sin este valor: sin límite en el chat y 120 cuando nadie está
   # delante (oai run, MCP, proxy). Al acercarse, cierra con un informe. CLI: oai run --max-minutes 30
   # max_minutes: 120
+  # Tokens que el agente principal lee y escribe antes de tener que encargar el resto. Por defecto, un
+  # cuarto del contexto con 8000 como máximo; 0 = nunca se le exige
+  # delegate_above_tokens: 8000
 
 # ==============================================================================
 # PERMISOS (sandbox): las rutas siempre quedan confinadas al workspace.

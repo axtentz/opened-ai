@@ -218,14 +218,11 @@ impl<'a> AgentRunner<'a> {
                 &format!("· Contexto de @{} ajustado al presupuesto (~{} tk)", self.agent, budget),
             );
         }
-        // Razonar y escribir un archivo comparten la respuesta: un modelo capaz usa el hueco que quede
-        let max_tokens = if self.direct {
-            let context = self.effective_context(p.model).await;
-            let free = budget.saturating_sub(estimate_tokens(messages)) + p.max_tokens;
-            autonomy::answer_budget(p.max_tokens, context).min(free).max(p.max_tokens)
-        } else {
-            p.max_tokens
-        };
+        // Se reserva poco y se permite lo que quede libre: casi todas las respuestas son cortas, pero
+        // razonar y escribir un archivo comparten la misma
+        let context = self.effective_context(p.model).await;
+        let free = budget.saturating_sub(estimate_tokens(messages)) + p.max_tokens;
+        let max_tokens = autonomy::answer_budget(p.max_tokens, context, self.direct).min(free).max(p.max_tokens);
         let mut attempt = 0;
         loop {
             let call = self
