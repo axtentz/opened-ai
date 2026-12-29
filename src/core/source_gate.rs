@@ -29,13 +29,17 @@ struct State {
     sources: Vec<Source>,
     blocks: usize,
     written_unread: bool,
+    pages: Vec<PathBuf>,
 }
 
 /// Lo que comparten todos los agentes de una petición: el texto del usuario, sus fuentes y el tiempo.
 pub struct SourceGate {
     state: Mutex<State>,
     request: String,
+    /// Archivos citados que no existen, cada uno con los que hay en su carpeta.
+    missing: Vec<(String, Vec<String>)>,
     closes_at: Option<Instant>,
+    ends_at: Option<Instant>,
 }
 
 fn re_intent() -> &'static Regex {
@@ -96,9 +100,39 @@ fn resolve_source(workspace: &Path, cited: &str) -> Option<String> {
     rel(found.into_iter().next()?)
 }
 
+/// `true` si parece la ruta de un archivo y no el nombre de una tecnología (`Node.js`) o un dominio.
+fn looks_like_path(cited: &str) -> bool {
+    const PLAIN: &[&str] = &["md", "txt", "json", "jsonl", "csv", "tsv", "yaml", "yml", "toml", "xml", "html", "css", "sql", "log", "ini", "rs", "py", "ts", "tsx", "go", "java", "cs", "sh", "ps1"];
+    const CODE: &[&str] = &["js", "jsx", "mjs", "c", "h", "cpp", "php", "rb", "vue", "svelte"];
+    let ext = cited.rsplit_once('.').map(|(_, e)| e.to_lowercase()).unwrap_or_default();
+    PLAIN.contains(&ext.as_str()) || (CODE.contains(&ext.as_str()) && cited.contains(['/', '\\']))
+}
+
+/// Hasta seis archivos de la carpeta donde debería estar `cited` (o de la raíz si no existe).
+fn neighbours(workspace: &Path, cited: &str) -> Vec<String> {
+    let unified = cited.replace('\\', "/");
+    let sub = unified.rsplit_once('/').map_or("", |(d, _)| d);
+    let inside = |p: &Path| p.canonicalize().ok().zip(workspace.canonicalize().ok()).is_some_and(|(d, w)| d.starts_with(w));
+    let dir = Some(workspace.join(sub)).filter(|d| d.is_dir() && inside(d));
+    let prefix = if dir.is_some() && !sub.is_empty() { format!("{}/", sub.trim_start_matches("./")) } else { String::new() };
+    let mut names: Vec<String> = std::fs::read_dir(dir.unwrap_or_else(|| workspace.to_path_buf()))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().is_file())
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|n| !n.starts_with('.'))
+        .map(|n| format!("{}{}", prefix, n))
+        .collect();
+    names.sort();
+    names.truncate(6);
+    names
+}
+
 impl SourceGate {
     pub fn from_request(workspace: &Path, text: &str) -> Self {
         let mut sources: Vec<Source> = Vec::new();
+        let mut missing: Vec<(String, Vec<String>)> = Vec::new();
         if re_intent().is_match(text) {
             let clean = re_url().replace_all(text, " ");
             for m in re_file().find_iter(&clean) {
@@ -107,6 +141,9 @@ impl SourceGate {
                     if !sources.iter().any(|s| s.path == path) {
                         sources.push(Source { cited, path, read: false });
                     }
+                } else if missing.len() < 3 && looks_like_path(&cited) && !missing.iter().any(|(c, _)| *c == cited) {
+                    let near = neighbours(workspace, &cited);
+                    missing.push((cited, near));
                 }
                 if sources.len() == MAX_SOURCES {
                     break;
@@ -116,13 +153,16 @@ impl SourceGate {
         Self {
             state: Mutex::new(State { sources, ..Default::default() }),
             request: text.trim().to_string(),
+            missing,
             closes_at: None,
+            ends_at: None,
         }
     }
 
     /// Reserva el último 15 % para la síntesis y el informe final.
     pub fn with_minutes(mut self, minutes: u64) -> Self {
         self.closes_at = (minutes > 0).then(|| Instant::now() + Duration::from_secs(minutes * 51));
+        self.ends_at = (minutes > 0).then(|| Instant::now() + Duration::from_secs(minutes * 60));
         self
     }
 
@@ -134,6 +174,28 @@ impl SourceGate {
 
     pub fn time_is_up(&self) -> bool {
         self.closes_at.is_some_and(|t| Instant::now() >= t)
+    }
+
+    /// Lo que se puede esperar aún a una respuesta del modelo. Deja siempre un mínimo para el informe
+    /// final, pero un servidor colgado no puede alargar la petición sin límite.
+    pub fn patience(&self) -> Option<Duration> {
+        self.ends_at.map(|t| t.saturating_duration_since(Instant::now()).max(Duration::from_secs(60)))
+    }
+
+    /// Aviso para el agente principal: archivos que la petición da por existentes y no están. Sin esto,
+    /// un modelo pequeño lee otro parecido y responde como si fuera el pedido.
+    pub fn missing_note(&self) -> Option<String> {
+        (!self.missing.is_empty()).then(|| {
+            let list: Vec<String> = self
+                .missing
+                .iter()
+                .map(|(c, near)| if near.is_empty() { format!("`{}`", c) } else { format!("`{}` (en su lugar hay: {})", c, near.join(", ")) })
+                .collect();
+            format!(
+                "[Nota del harness: ahora mismo no existe {}. Si es un archivo que debías leer, dilo claramente en tu respuesta aunque uses otro; si es uno que vas a crear, ignora esta nota.]",
+                list.join("; ")
+            )
+        })
     }
 
     /// Lo que pidió el usuario, acotado para no llenar el contexto de un modelo pequeño.
@@ -198,9 +260,10 @@ impl SourceGate {
     }
 
     /// `Some(error)` si la escritura debe esperar a que se lea una fuente citada.
-    pub fn check_write(&self, tool: &str, raw_args: &str, allowed: &[String]) -> Option<String> {
+    /// Con `warn_only` (modelos que trabajan por su cuenta) no frena: solo queda el aviso del reporte.
+    pub fn check_write(&self, tool: &str, raw_args: &str, allowed: &[String], warn_only: bool) -> Option<String> {
         // Un agente que no puede leer no podría cumplirla
-        if !matches!(tool, "write_file" | "apply_diff") || !allowed.iter().any(|t| t == "read_file") {
+        if !crate::tools::is_edit_tool(tool) || !allowed.iter().any(|t| t == "read_file") {
             return None;
         }
         let args: Value = serde_json::from_str(raw_args).unwrap_or(Value::Null);
@@ -216,7 +279,7 @@ impl SourceGate {
             return None;
         }
         let what = describe(&pending);
-        if st.blocks >= MAX_BLOCKS {
+        if warn_only || st.blocks >= MAX_BLOCKS {
             st.written_unread = true;
             return None;
         }
@@ -225,6 +288,19 @@ impl SourceGate {
             "[ERROR FUENTE SIN LEER]: el encargo se basa en {} y ningún agente lo ha leído todavía; no se escribió nada. Ábrelo con `read_file` y vuelve a escribir usando solo datos que aparezcan ahí. No inventes comandos, cifras ni enlaces.",
             what
         ))
+    }
+
+    /// Páginas HTML escritas durante la petición, por cualquier agente.
+    pub fn note_page(&self, file: &Path) {
+        let html = file.extension().is_some_and(|e| e.eq_ignore_ascii_case("html") || e.eq_ignore_ascii_case("htm"));
+        let mut st = self.state.lock().unwrap();
+        if html && !st.pages.iter().any(|p| p == file) {
+            st.pages.push(file.to_path_buf());
+        }
+    }
+
+    pub fn pages(&self) -> Vec<PathBuf> {
+        self.state.lock().unwrap().pages.iter().filter(|p| p.is_file()).cloned().collect()
     }
 
     /// Advertencia para el reporte si se acabó escribiendo sin leer la fuente.
@@ -281,7 +357,7 @@ mod tests {
         vec!["read_file".into(), "write_file".into()]
     }
     fn write(g: &SourceGate, path: &str) -> Option<String> {
-        g.check_write("write_file", &json!({ "path": path, "content": "x" }).to_string(), &tools())
+        g.check_write("write_file", &json!({ "path": path, "content": "x" }).to_string(), &tools(), false)
     }
 
     #[test]
@@ -327,7 +403,29 @@ mod tests {
         assert!(g.unread_warning().unwrap().contains("SPEC.md"));
         // Quien no tiene read_file no queda bloqueado
         let g = SourceGate::from_request(&d, "read SPEC.md and write the page");
-        assert!(g.check_write("write_file", r#"{"path":"p"}"#, &["write_file".into()]).is_none());
+        assert!(g.check_write("write_file", r#"{"path":"p"}"#, &["write_file".into()], false).is_none());
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn cited_files_that_do_not_exist_are_announced() {
+        let ws = std::env::temp_dir().join(format!("oai_missing_{}", std::process::id()));
+        std::fs::create_dir_all(ws.join("docs")).unwrap();
+        std::fs::write(ws.join("docs/manual.md"), "x").unwrap();
+        let note = |t: &str| SourceGate::from_request(&ws, t).missing_note();
+        let n = note("Lee docs/GUIA.md y dime qué explica").unwrap();
+        assert!(n.contains("`docs/GUIA.md`") && n.contains("docs/manual.md"), "{}", n);
+        assert!(note("Lee docs/manual.md y resume").is_none());
+        assert!(note("Según la web de Node.js, revisa el puerto").is_none(), "una tecnología no es un archivo");
+        assert!(note("Lee ../../otro/secreto.md").is_none_or(|n| !n.contains("..//")));
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn a_hung_server_cannot_outlast_the_time_limit() {
+        let g = SourceGate::from_request(Path::new("."), "x");
+        assert!(g.patience().is_none(), "sin límite no hay corte");
+        let left = g.with_minutes(5).patience().unwrap();
+        assert!(left <= Duration::from_secs(300) && left > Duration::from_secs(290));
     }
 }

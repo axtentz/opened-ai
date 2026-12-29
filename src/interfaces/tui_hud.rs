@@ -889,10 +889,10 @@ pub fn format_tool_target(tool_name: &str, raw_args: &str) -> (&'static str, Str
             ("Read", loc)
         }
         "apply_diff" => ("Edit", args["path"].as_str().unwrap_or("?").to_string()),
-        "write_file" => {
+        "write_file" | "append_file" => {
             let path = args["path"].as_str().unwrap_or("?");
             let bytes = args["content"].as_str().map(|s| s.len()).unwrap_or(0);
-            ("Write", format!("{} ({} B)", path, bytes))
+            (if tool_name == "write_file" { "Write" } else { "Append" }, format!("{} ({} B)", path, bytes))
         }
         "shell_exec" => {
             let cmd = args["command"].as_str().unwrap_or("?");

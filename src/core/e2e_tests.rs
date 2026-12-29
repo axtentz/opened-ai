@@ -708,3 +708,108 @@ async fn a_reviewer_that_rewrites_a_file_from_the_shell_is_reported() {
     assert!(ws.join("nuevo.txt").exists());
     let _ = std::fs::remove_dir_all(&ws);
 }
+
+const CODER: &str = "  dev:\n    model: sub\n    max_iterations: 6\n    allowed_tools: [read_file, write_file, apply_diff]\n    system_prompt: \"Programa.\"\n";
+
+fn tool_names(req: &Value) -> Vec<String> {
+    req["tools"].as_array().unwrap().iter().map(|t| t["function"]["name"].as_str().unwrap().to_string()).collect()
+}
+
+/// Respuesta cortada por `max_tokens` a mitad de los argumentos de una herramienta.
+fn sse_cut_call(name: &str, partial_args: &str) -> Reply {
+    Reply::Sse(format!(
+        "data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":0,\"function\":{{\"name\":\"{}\",\"arguments\":{}}}}}]}}}}]}}\n\n\
+         data: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"length\"}}],\"usage\":{{\"prompt_tokens\":120,\"completion_tokens\":900}}}}\n\n\
+         data: [DONE]\n\n",
+        name,
+        serde_json::to_string(partial_args).unwrap()
+    ))
+}
+
+#[tokio::test]
+async fn a_capable_model_writes_by_itself_and_a_small_one_delegates() {
+    for (model, direct) in [("qwen4-35b", true), ("qwen35-4b", false)] {
+        let (url, mock) = start_mock(vec![sse_text("Hecho.")]).await;
+        let ws = tmp_ws("modo");
+        let mut cfg = config(&url, CODER);
+        cfg.agents.get_mut("ti_manager").unwrap().model = model.into();
+        let client = LlamaClient::new(cfg.server.clone()).unwrap();
+        // El servidor simulado declara 8K por modelo: con tan poco contexto, hasta uno grande va guiado
+        run_orchestrator(&client, &cfg, &ws, "haz algo").await.unwrap();
+        assert!(!tool_names(&mock.requests.lock().unwrap()[0]).contains(&"write_file".to_string()));
+
+        cfg.autonomy = if direct { "direct" } else { "guided" }.into();
+        run_orchestrator(&client, &cfg, &ws, "haz algo").await.unwrap();
+        let reqs = mock.requests.lock().unwrap();
+        let names = tool_names(&reqs[1]);
+        assert_eq!(names.contains(&"write_file".to_string()), direct, "{:?}", names);
+        assert_eq!(names.contains(&"append_file".to_string()), direct);
+        // Ningún agente tiene consola en esta config: el modo directo no la añade
+        assert!(!names.contains(&"shell_exec".to_string()) && names.contains(&"delegate_subagent".to_string()));
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+}
+
+#[tokio::test]
+async fn direct_mode_gets_failed_checks_back_and_tells_the_user_what_remains() {
+    let (url, mock) = start_mock(vec![
+        sse_tool_call("write_file", json!({ "path": "a.txt", "content": "uno\n" })),
+        sse_text("Listo."),
+        sse_text("Listo otra vez."),
+        sse_text("No puedo más."),
+    ])
+    .await;
+    let ws = tmp_ws("cierre");
+    let mut cfg = config(&url, CODER);
+    cfg.autonomy = "direct".into();
+    cfg.verify_command = Some("git este-comando-no-existe".into());
+    let client = LlamaClient::new(cfg.server.clone()).unwrap();
+    let out = run_orchestrator(&client, &cfg, &ws, "crea a.txt").await.unwrap();
+    assert!(ws.join("a.txt").is_file());
+    let reqs = mock.requests.lock().unwrap();
+    assert_eq!(reqs.len(), 4, "dos rondas de corrección como máximo");
+    assert!(last_user_text(&reqs[2]).contains("COMPROBACIÓN AUTOMÁTICA") && last_user_text(&reqs[2]).contains("este-comando-no-existe"));
+    assert!(out.final_response.starts_with("No puedo más.") && out.final_response.contains("Sigue fallando"), "{}", out.final_response);
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[tokio::test]
+async fn a_file_cut_by_the_length_limit_is_kept_and_continued() {
+    let lines: String = (1..=20).map(|i| format!("línea \\\"{}\\\" con c:\\\\ruta\\n", i)).collect();
+    let (url, mock) = start_mock(vec![
+        sse_cut_call("write_file", &format!("{{\"path\":\"largo.md\",\"content\":\"{}a medi", lines)),
+        sse_tool_call("append_file", json!({ "path": "largo.md", "content": "FIN\n" })),
+        sse_text("Completo."),
+    ])
+    .await;
+    let ws = tmp_ws("corte");
+    let cfg = config(&url, CODER);
+    let client = LlamaClient::new(cfg.server.clone()).unwrap();
+    let rep = run_disposable_subagent(&client, &cfg, &ws, "dev", "escribe largo.md", None).await.unwrap();
+    assert_eq!(rep.status, "COMPLETED");
+    let text = std::fs::read_to_string(ws.join("largo.md")).unwrap();
+    assert_eq!(text.lines().count(), 21, "{}", text);
+    assert!(text.starts_with("línea \"1\" con c:\\ruta\n") && text.ends_with("línea \"20\" con c:\\ruta\nFIN\n") && !text.contains("a medi"));
+    let reqs = mock.requests.lock().unwrap();
+    let told = reqs[1]["messages"].as_array().unwrap().iter().rfind(|m| m["role"] == "tool").unwrap()["content"].as_str().unwrap().to_string();
+    assert!(told.contains("ARCHIVO INCOMPLETO") && told.contains("append_file"), "{}", told);
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[tokio::test]
+async fn a_cut_rewrite_never_replaces_a_complete_file() {
+    let half: String = (1..=20).map(|i| format!("nueva {}\\n", i)).collect();
+    let (url, _mock) = start_mock(vec![
+        sse_tool_call("read_file", json!({ "path": "a.md" })),
+        sse_cut_call("write_file", &format!("{{\"path\":\"a.md\",\"content\":\"{}", half)),
+        sse_text("No pude."),
+    ])
+    .await;
+    let ws = tmp_ws("corte2");
+    std::fs::write(ws.join("a.md"), "original completo\n").unwrap();
+    let cfg = config(&url, CODER);
+    let client = LlamaClient::new(cfg.server.clone()).unwrap();
+    run_disposable_subagent(&client, &cfg, &ws, "dev", "reescribe a.md", None).await.unwrap();
+    assert_eq!(std::fs::read_to_string(ws.join("a.md")).unwrap(), "original completo\n");
+    let _ = std::fs::remove_dir_all(&ws);
+}

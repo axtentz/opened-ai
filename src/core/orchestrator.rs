@@ -1,13 +1,15 @@
 use crate::config::HarnessConfig;
+use crate::core::autonomy;
+use crate::core::checkpoint::create_git_checkpoint;
 use crate::core::client::{sanitize_tool_calls_for_storage, ChatMessage, LlamaClient, SlotOutcome};
 use crate::core::events::{self, AgentEvent};
 use crate::core::loop_guard::{extract_tolerant_tool_calls, malformed_tool_call_hint, MAX_MALFORMED_TOOL_RETRIES};
 use crate::core::runtime::{estimate_tokens, AgentRunner, LlmParams};
 use crate::core::sandbox;
 use crate::core::source_gate::SourceGate;
-use crate::core::subagent::{compact_ephemeral_history, run_subagent_with_sources};
+use crate::core::subagent::{agent_verify_command, compact_ephemeral_history, cut_answer_note, run_subagent_with_sources, run_verify};
 use crate::interfaces::tui_hud;
-use crate::tools::{fsutil, get_tools_schema, runtime_os_shell_hint};
+use crate::tools::{fsutil, get_tools_schema, is_edit_tool, page_check, runtime_os_shell_hint, with_companions};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -22,6 +24,25 @@ const STAGNATION_HARD_STOP: usize = 10;
 const MAX_LENGTH_CONTINUATIONS: usize = 2;
 /// Encargos sin cambios, con el trabajo ya escrito, tras los que se pide contrastar con la petición y cerrar.
 const REVIEWS_BEFORE_CLOSING: usize = 3;
+
+/// Veces que se devuelve el trabajo por fallos comprobados antes de entregarlo con el aviso.
+const MAX_FIX_ROUNDS: usize = 2;
+
+/// Lo que el agente principal usa por su cuenta en modo directo, además de lo suyo.
+const DIRECT_TOOLS: &[&str] = &[
+    "list_files", "find_files", "search_code", "read_file", "write_file", "append_file", "apply_diff", "shell_exec", "bg_start",
+    "bg_logs", "bg_kill", "serve_folder", "web_rag", "git_diff", "load_skill",
+];
+
+const DIRECT_PROMPT: &str = "Eres el agente principal de Opened-AI. Resuelve tú mismo la petición del usuario, de principio a fin, con tus herramientas.
+- Lee lo que la petición cite antes de escribir sobre ello. Usa solo datos, comandos, cifras y enlaces que hayas visto ahí; lo que no conste, no lo pongas.
+- Si la petición da por hecho algo que no existe en el proyecto (una función, un comando, un archivo), dilo al usuario: no lo documentes como real ni lo construyas por tu cuenta.
+- Cumple todo lo que pide y nada que no pida. Decide tú el orden: no hacen falta planes ni documentos intermedios.
+- Archivo largo: primera parte con `write_file` y el resto con `append_file`. Cambios puntuales: `apply_diff`.
+- Prueba lo que hagas cuando se pueda ejecutar. Al terminar, el programa abre las páginas HTML que hayas escrito y te devuelve los fallos concretos que encuentre: no hace falta que montes esa revisión.
+- `delegate_subagent` es opcional: solo para una parte grande e independiente, o que necesite otro rol (investigar a fondo en la web, recorrer un flujo en un navegador real, auditar seguridad). El subagente no ve esta conversación: dale rutas y datos exactos.
+- Si una guía te sirve de verdad para esta tarea, ábrela con `load_skill`; si no, sigue sin ella.
+- Acaba con un resumen breve: qué hiciste y dónde, qué comprobaste y qué quedó sin comprobar.";
 
 /// Avisa una sola vez por proceso de que la caché KV del manager no funciona con este backend.
 /// El turno sigue sin ella: solo se pierde la reutilización del prefijo tras cada delegación.
@@ -117,6 +138,7 @@ pub fn build_manager_system_prompt(config: &HarnessConfig, workspace: &Path) -> 
         .map(|a| a.system_prompt.trim())
         .unwrap_or("Eres el TI Manager de Opened-AI.");
 
+    let memory_block = memory_note(workspace);
     let mut subagent_roster =
         String::from("\nSubagentes disponibles en config.yaml para `delegate_subagent`:\n");
     let mut roster_names: Vec<&String> = config.agents.keys().collect();
@@ -135,9 +157,21 @@ pub fn build_manager_system_prompt(config: &HarnessConfig, workspace: &Path) -> 
         }
     }
 
+    format!(
+        "{}\n{}\nSi la petición da por hecho algo que no existe en el proyecto (una función, un comando, un archivo), dilo al usuario: no lo documentes como real ni lo construyas por tu cuenta.\nRegla anti-alucinación en `delegate_subagent`: NO afirmes de memoria nombres exactos de variantes, métodos o breaking changes de dependencias; delega el archivo, el error real observado y pide verificar la API instalada en disco cuando falte un símbolo. Para ejecutar builds, tests o solo reportar errores SIN editar archivos, delega SIEMPRE a `qa_tester` (nunca a `semi_sr_dev`). Delega subtareas atómicas: máximo 1 archivo objetivo (o ≤5 errores) por delegate_subagent.\nWorkspace base: {}\n{}{}",
+        mgr_prompt,
+        runtime_os_shell_hint(),
+        workspace.display(),
+        memory_block,
+        subagent_roster
+    )
+}
+
+/// Notas del proyecto para el agente principal.
+fn memory_note(workspace: &Path) -> String {
     let memory_path = workspace.join(".harness").join("MEMORY.md");
     // Seguridad: la memoria del repo solo se inyecta si el usuario confió en el workspace
-    let memory_block = if !sandbox::workspace_trusted() {
+    if !sandbox::workspace_trusted() {
         String::new()
     } else {
         fs::read_to_string(&memory_path)
@@ -149,16 +183,100 @@ pub fn build_manager_system_prompt(config: &HarnessConfig, workspace: &Path) -> 
             format!("\n[MEMORIA DEL PROYECTO (.harness/MEMORY.md)]:\n{}\n", truncated)
         })
         .unwrap_or_default()
-    };
+    }
+}
 
+/// Prompt del modo directo: el mismo agente lee, escribe y prueba.
+fn build_direct_system_prompt(config: &HarnessConfig, workspace: &Path) -> String {
+    let mut roster: Vec<String> =
+        config.agents.iter().filter(|(n, _)| *n != "ti_manager").map(|(n, a)| format!("- `{}`: {}", n, a.role)).collect();
+    roster.sort();
+    let guides: Vec<String> = crate::skills::discover_skills(workspace).into_iter().map(|s| s.name).collect();
     format!(
-        "{}\n{}\nRegla anti-alucinación en `delegate_subagent`: NO afirmes de memoria nombres exactos de variantes, métodos o breaking changes de dependencias; delega el archivo, el error real observado y pide verificar la API instalada en disco cuando falte un símbolo. Para ejecutar builds, tests o solo reportar errores SIN editar archivos, delega SIEMPRE a `qa_tester` (nunca a `semi_sr_dev`). Delega subtareas atómicas: máximo 1 archivo objetivo (o ≤5 errores) por delegate_subagent.\nWorkspace base: {}\n{}{}",
-        mgr_prompt,
+        "{}\n{}\nWorkspace base: {}\n{}\nSubagentes:\n{}\nGuías: {}\n",
+        DIRECT_PROMPT,
         runtime_os_shell_hint(),
         workspace.display(),
-        memory_block,
-        subagent_roster
+        memory_note(workspace),
+        roster.join("\n"),
+        guides.join(", ")
     )
+}
+
+/// Herramientas del modo directo. Solo las que la configuración ya da a algún agente: si alguien quitó
+/// la consola a todos, este modo no se la devuelve.
+fn direct_tools(config: &HarnessConfig, own: &[String]) -> Vec<String> {
+    let granted = |t: &str| config.agents.values().any(|a| a.allowed_tools.iter().any(|x| x == t));
+    let mut out = own.to_vec();
+    for t in DIRECT_TOOLS.iter().filter(|t| granted(t)) {
+        if !out.iter().any(|x| x == t) {
+            out.push(t.to_string());
+        }
+    }
+    with_companions(out)
+}
+
+#[derive(Default)]
+struct Findings {
+    broken: Vec<String>,
+    doubtful: Vec<String>,
+    checked: Vec<String>,
+    skipped: Vec<String>,
+}
+
+impl Findings {
+    fn for_model(&self, direct: bool) -> String {
+        let mut t = String::from("[COMPROBACIÓN AUTOMÁTICA]: el programa probó el resultado y encontró esto:\n");
+        for b in &self.broken {
+            t.push_str(&format!("- FALLO: {}\n", b));
+        }
+        for d in &self.doubtful {
+            t.push_str(&format!("- POR REVISAR (déjalo si es intencionado): {}\n", d));
+        }
+        t.push_str(if direct {
+            "Busca la causa, corrígela con cambios puntuales y responde con el resumen final. Se volverá a comprobar."
+        } else {
+            "Delega SOLO la corrección de esos puntos, citándolos tal cual, a un agente que edite, y luego entrega el informe final. Se volverá a comprobar."
+        });
+        t
+    }
+
+    fn for_user(&self) -> String {
+        let mut t = String::new();
+        for (title, items) in [
+            ("⚠️ Sigue fallando según la comprobación automática", &self.broken),
+            ("Por revisar", &self.doubtful),
+            ("Comprobado por el programa", &self.checked),
+            ("Sin comprobar", &self.skipped),
+        ] {
+            if !items.is_empty() {
+                t.push_str(&format!("\n\n{}:\n- {}", title, items.join("\n- ")));
+            }
+        }
+        t
+    }
+}
+
+/// Lo que el programa puede comprobar sin gastar tokens: el comando de verificación y las páginas escritas.
+async fn closing_checks(config: &HarnessConfig, workspace: &Path, sources: &SourceGate, verify: Option<&str>) -> Findings {
+    let mut f = Findings::default();
+    if let Some(cmd) = verify {
+        tui_hud::push_action(0, "Verify", cmd, "comprobación final");
+        match run_verify(workspace, config, cmd).await {
+            (true, _) => f.checked.push(format!("`{}` pasa", cmd)),
+            (false, out) => f.broken.push(format!("`{}` falla:\n{}", cmd, out)),
+        }
+    }
+    let pages = sources.pages();
+    if !pages.is_empty() {
+        tui_hud::set_activity("🔎 Comprobando las páginas en el navegador".to_string());
+        let p = page_check::check_pages(config, workspace, &pages).await;
+        f.broken.extend(p.broken);
+        f.doubtful = p.doubtful;
+        f.checked.extend(p.checked);
+        f.skipped = p.skipped;
+    }
+    f
 }
 
 /// Tools del manager con los subagentes que existen de verdad en esta configuración.
@@ -272,16 +390,24 @@ pub async fn run_orchestrator_with_session(
     }
     let sources = SourceGate::from_request(workspace, user_goal).with_minutes(config.context_budget.max_minutes);
     let mut goal_msg = crate::core::agent_spec::manager_user_message(workspace, user_goal);
-    if let Some(note) = sources.renamed_note() {
+    for note in [sources.renamed_note(), sources.missing_note()].into_iter().flatten() {
         goal_msg.push_str(&format!("\n\n{}", note));
     }
     session.messages.push(ChatMessage::user(goal_msg));
 
     let mut runner = AgentRunner::new(client, config, workspace, "ti_manager", mgr_cfg.allowed_tools.clone(), 0);
     runner.sources = Some(&sources);
+    let context = runner.effective_context(&mgr_cfg.model).await;
+    let direct = autonomy::is_direct(client, config, &mgr_cfg.model, context).await;
+    runner.direct = direct;
+    let allowed = if direct { direct_tools(config, &mgr_cfg.allowed_tools) } else { mgr_cfg.allowed_tools.clone() };
+    runner.allowed = allowed.clone();
+    // El mismo historial puede venir de otro modelo o de otro modo
+    session.messages[0] =
+        ChatMessage::system(if direct { build_direct_system_prompt(config, workspace) } else { build_manager_system_prompt(config, workspace) });
     let params = LlmParams {
         model: &mgr_cfg.model,
-        tools: Some(manager_tools(config, &mgr_cfg.allowed_tools)),
+        tools: Some(manager_tools(config, &allowed)),
         temperature: mgr_cfg.temperature,
         max_tokens: mgr_cfg.max_tokens,
         extra_body: mgr_cfg.effective_extra_body(),
@@ -298,6 +424,9 @@ pub async fn run_orchestrator_with_session(
     let mut work_written = false;
     let mut reviews = 0usize;
     let mut closing = false;
+    let mut edits_made = 0usize;
+    let mut fix_rounds = 0usize;
+    let mut checkpointed = false;
 
     let unlimited = mgr_cfg.max_iterations == 0;
     let max_label = if unlimited { "∞".to_string() } else { mgr_cfg.max_iterations.to_string() };
@@ -306,7 +435,7 @@ pub async fn run_orchestrator_with_session(
 
     tui_hud::sync_plan(workspace);
     tui_hud::set_mode_orchestrator(&mgr_cfg.model, mgr_cfg.max_iterations);
-    tui_hud::push_group_header("👔", "TI MANAGER", &format!("{} · turnos {}", mgr_cfg.model, max_label));
+    tui_hud::push_group_header("👔", "TI MANAGER", &format!("{} · {} · turnos {}", mgr_cfg.model, if direct { "modo directo" } else { "modo guiado" }, max_label));
 
     let avg = |v: &[f64]| if v.is_empty() { 0.0 } else { v.iter().sum::<f64>() / v.len() as f64 };
 
@@ -340,7 +469,7 @@ pub async fn run_orchestrator_with_session(
         let tool_calls = if closing {
             Vec::new()
         } else {
-            extract_tolerant_tool_calls(&resp.content, &resp.tool_calls, &mgr_cfg.allowed_tools)
+            extract_tolerant_tool_calls(&resp.content, &resp.tool_calls, &allowed)
         };
 
         if tool_calls.is_empty() {
@@ -348,13 +477,11 @@ pub async fn run_orchestrator_with_session(
                 continuations += 1;
                 partial_answer.push_str(&resp.content);
                 session.messages.push(ChatMessage::assistant_turn(&resp, None));
-                session.messages.push(ChatMessage::user(
-                    "[SISTEMA]: tu respuesta se cortó por límite de tokens. Continúa exactamente donde quedaste.",
-                ));
+                session.messages.push(ChatMessage::user(cut_answer_note(&resp.content)));
                 continue;
             }
             if !closing && malformed_retries < MAX_MALFORMED_TOOL_RETRIES {
-                if let Some(hint) = malformed_tool_call_hint(&resp.content, &mgr_cfg.allowed_tools) {
+                if let Some(hint) = malformed_tool_call_hint(&resp.content, &allowed) {
                     malformed_retries += 1;
                     tui_hud::push_notice(
                         0,
@@ -367,6 +494,21 @@ pub async fn run_orchestrator_with_session(
                 }
             }
             let mut final_text = format!("{}{}", partial_answer, resp.content);
+            // El programa comprueba el resultado; el modelo solo vuelve a intervenir si algo falla
+            if !closing {
+                let verify = if direct && edits_made > 0 { agent_verify_command(config, &mgr_cfg.verify_command) } else { None };
+                let found = closing_checks(config, workspace, &sources, verify.as_deref()).await;
+                let fixable = !found.broken.is_empty() || (fix_rounds == 0 && !found.doubtful.is_empty());
+                if fixable && fix_rounds < MAX_FIX_ROUNDS {
+                    fix_rounds += 1;
+                    partial_answer.clear();
+                    tui_hud::push_notice(0, true, &format!("🔎 Comprobación automática: {} fallos por corregir.", found.broken.len() + found.doubtful.len()));
+                    session.messages.push(ChatMessage::assistant_turn(&resp, None));
+                    session.messages.push(ChatMessage::user(found.for_model(direct)));
+                    continue;
+                }
+                final_text = format!("{}{}", final_text.trim(), found.for_user());
+            }
             if closing {
                 if final_text.trim().is_empty() || !resp.tool_calls.is_empty() {
                     final_text.push_str(&format!(
@@ -415,7 +557,7 @@ pub async fn run_orchestrator_with_session(
         for tc in &tool_calls {
             let tool_name = tc.function.name.as_str();
 
-            if tool_name == "delegate_subagent" && mgr_cfg.allowed_tools.iter().any(|t| t == "delegate_subagent") {
+            if tool_name == "delegate_subagent" && allowed.iter().any(|t| t == "delegate_subagent") {
                 let args: serde_json::Value = match crate::core::client::parse_valid_tool_args(&tc.function.arguments) {
                     Ok(v) => v,
                     Err(msg) => {
@@ -559,7 +701,16 @@ pub async fn run_orchestrator_with_session(
             }
 
             let plan_before = plan_counts(workspace);
+            if direct && !checkpointed && config.context_budget.auto_git_checkpoint && (is_edit_tool(tool_name) || matches!(tool_name, "shell_exec" | "bg_start")) {
+                checkpointed = true;
+                create_git_checkpoint(workspace, "pre-ti_manager").await;
+            }
             let out = runner.run_tool(tc, &format!("turno {}", turn_tag)).await;
+            if out.ok && is_edit_tool(tool_name) {
+                edits_made += 1;
+            }
+            // Trabajando por su cuenta, leer o probar también es avanzar (las repeticiones las corta el loop guard)
+            made_concrete_progress |= direct && out.ok;
             match tool_name {
                 "update_plan" if out.ok => {
                     let after = plan_counts(workspace);
@@ -630,6 +781,13 @@ pub async fn run_orchestrator_with_session(
         }
         session.save(workspace);
 
+        if direct {
+            if let Some(what) = runner.relieve_direct(&mut session.messages, &params, resp.prompt_tokens + resp.completion_tokens).await {
+                tui_hud::push_notice(0, false, &format!("· TI Manager: {}", what));
+                session.save(workspace);
+            }
+            continue;
+        }
         // Compactación por umbral del manager (además del presupuesto duro del runtime)
         let compact_enabled = mgr_cfg.auto_compact_context.unwrap_or(true);
         let threshold = match mgr_cfg.compact_threshold_tokens {

@@ -18,6 +18,10 @@ server:
   # Usar persistencia de KV Cache (/slots/0?action=save|restore) para el TI Manager
   enable_slot_caching: true
 
+# Cuánta guía reciben los modelos: `auto` decide por modelo (más de 16B y contexto de 24K o más:
+# el agente principal lee, escribe y prueba solo; más pequeño: delega encargos cortos con controles).
+# `direct` o `guided` lo fijan para todos.
+autonomy: auto
 
 context_budget:
   max_context_tokens: 65536

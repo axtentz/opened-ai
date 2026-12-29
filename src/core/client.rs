@@ -1063,7 +1063,7 @@ pub fn parse_valid_tool_args(raw: &str) -> Result<Value, String> {
             "[ERROR ARGUMENTOS INVÁLIDOS]: `arguments` debe ser un objeto JSON válido. Vuelve a emitir la llamada completa y concisa.".to_string(),
         ),
         Err(e) => Err(format!(
-            "[ERROR ARGUMENTOS TRUNCADOS/INVÁLIDOS]: El JSON de `arguments` quedó incompleto o inválido ({}). Probablemente alcanzaste `max_tokens` o entraste en repetición. NO repitas listas largas ni pegues código; resume en <120 palabras y reintenta.",
+            "[ERROR ARGUMENTOS TRUNCADOS/INVÁLIDOS]: El JSON de `arguments` quedó incompleto o inválido ({}). Probablemente alcanzaste `max_tokens` o entraste en repetición. Reenvía una llamada más corta; si era un archivo, escríbelo por partes con `write_file` y `append_file`.",
             e
         )),
     }

@@ -29,6 +29,10 @@ pub struct HarnessConfig {
     /// Si pasa, el subagente queda `COMPLETED_VERIFIED`; si falla, recibe el error para corregir.
     #[serde(default)]
     pub verify_command: Option<String>,
+    /// Cuánta guía reciben los modelos: `auto` (según su tamaño y contexto) · `direct` (el agente
+    /// principal lee, escribe y prueba por su cuenta) · `guided` (delega encargos pequeños).
+    #[serde(default = "d_autonomy")]
+    pub autonomy: String,
     pub agents: HashMap<String, AgentConfig>,
     #[serde(skip)]
     pub loaded_from: Option<PathBuf>,
@@ -48,6 +52,10 @@ pub struct WebConfig {
     /// `false` = con SearXNG configurado, si falla no se envía la consulta a buscadores públicos.
     #[serde(default = "d_true")]
     pub public_fallback: bool,
+}
+
+fn d_autonomy() -> String {
+    "auto".into()
 }
 
 fn d_web_results() -> usize {
@@ -609,6 +617,9 @@ impl HarnessConfig {
         }
         if self.context_budget.soft_limit_tokens > self.context_budget.max_context_tokens {
             errors.push("context_budget.soft_limit_tokens > max_context_tokens".into());
+        }
+        if !crate::core::autonomy::MODES.contains(&self.autonomy.as_str()) {
+            errors.push(format!("autonomy `{}` inválido (auto | direct | guided)", self.autonomy));
         }
         if crate::core::sandbox::PermissionMode::parse(&self.permissions.mode).is_none() {
             errors.push(format!(

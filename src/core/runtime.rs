@@ -3,19 +3,22 @@
 //! - recuperación ante `ContextOverflow`,
 //! - despacho de herramientas con validación de argumentos, loop guard, HUD y eventos.
 
+use crate::core::autonomy;
 use crate::config::HarnessConfig;
 use crate::core::client::{drop_past_reasoning, parse_valid_tool_args, ChatMessage, ChatRequest, ContextOverflow, LlamaClient, LlmResponse, ToolCall};
 use crate::core::events::{self, AgentEvent};
-use crate::core::loop_guard::LoopGuard;
+use crate::core::loop_guard::{repair_json, LoopGuard};
 use crate::core::source_gate::SourceGate;
-use crate::core::subagent::compact_ephemeral_history;
+use crate::core::subagent::{compact_ephemeral_history, slim_written_files};
 use crate::interfaces::tui_hud;
 use crate::tools::mcp_client::McpSession;
-use crate::tools::{execute_tool, ToolCtx, ToolOutput};
+use crate::tools::{execute_tool, is_edit_tool, ToolCtx, ToolOutput};
 use anyhow::Result;
+use regex::Regex;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::Instant;
 
 /// Estimación barata de tokens (~3.2 chars/token para código y español mezclados + overhead por mensaje).
@@ -85,6 +88,8 @@ pub struct AgentRunner<'a> {
     pub loop_guard: LoopGuard,
     /// Fuentes que el encargo obliga a leer antes de escribir.
     pub sources: Option<&'a SourceGate>,
+    /// Modelo capaz: trabaja por su cuenta, sin los frenos pensados para modelos pequeños.
+    pub direct: bool,
     /// Archivos cuyo contenido conoce este agente, y veces que se le frenó sobrescribir uno ajeno.
     known_files: HashSet<PathBuf>,
     /// Herramientas de servidores MCP abiertos para este agente (se cierran con él).
@@ -120,6 +125,7 @@ impl<'a> AgentRunner<'a> {
             allowed,
             loop_guard: LoopGuard::new(2),
             sources: None,
+            direct: false,
             known_files: HashSet::new(),
             blind_blocks: HashMap::new(),
             mcp: McpSession::default(),
@@ -158,6 +164,9 @@ impl<'a> AgentRunner<'a> {
             }
         }
         if estimate_tokens(messages) > budget {
+            changed |= slim_written_files(messages);
+        }
+        if estimate_tokens(messages) > budget {
             changed |= shrink_tool_outputs(messages, 2, 1200);
         }
         if estimate_tokens(messages) > budget && messages.len() >= 6 {
@@ -171,6 +180,23 @@ impl<'a> AgentRunner<'a> {
             changed |= drop_old_reasoning(messages, 0);
         }
         changed
+    }
+
+    /// Alivio del contexto de un modelo que trabaja por su cuenta: primero suelta lo que ya está en
+    /// disco y solo resume el resto si no basta. Resumir de más obliga a releer las fuentes.
+    pub async fn relieve_direct(&self, messages: &mut Vec<ChatMessage>, p: &LlmParams<'_>, used: usize) -> Option<&'static str> {
+        let limit = self.prompt_budget(p.model, p.max_tokens, &p.tools).await * 9 / 10;
+        let before = estimate_tokens(messages);
+        if used.max(before) < limit {
+            return None;
+        }
+        drop_old_reasoning(messages, 2);
+        slim_written_files(messages);
+        if estimate_tokens(messages) * 10 < limit * 7 {
+            return Some("archivos ya escritos retirados del contexto");
+        }
+        compact_ephemeral_history(messages);
+        Some("historial resumido")
     }
 
     /// Llama al LLM con control de presupuesto y un reintento tras compactar si el servidor
@@ -190,20 +216,33 @@ impl<'a> AgentRunner<'a> {
                 &format!("· Contexto de @{} ajustado al presupuesto (~{} tk)", self.agent, budget),
             );
         }
+        // Razonar y escribir un archivo comparten la respuesta: un modelo capaz usa el hueco que quede
+        let max_tokens = if self.direct {
+            let context = self.effective_context(p.model).await;
+            let free = budget.saturating_sub(estimate_tokens(messages)) + p.max_tokens;
+            autonomy::answer_budget(p.max_tokens, context).min(free).max(p.max_tokens)
+        } else {
+            p.max_tokens
+        };
         let mut attempt = 0;
         loop {
-            let res = self
+            let call = self
                 .client
                 .chat(ChatRequest {
                     model: p.model,
                     messages,
                     tools: p.tools.clone(),
                     temperature: p.temperature,
-                    max_tokens: p.max_tokens,
+                    max_tokens,
                     strip_thinking: strip,
                     extra_body: p.extra_body.clone(),
-                })
-                .await;
+                });
+            let res = match self.sources.and_then(|s| s.patience()) {
+                Some(limit) => tokio::time::timeout(limit, call)
+                    .await
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("se agotó el tiempo de la petición esperando al modelo"))),
+                None => call.await,
+            };
             match res {
                 Ok(r) => {
                     events::emit(AgentEvent::LlmCall {
@@ -244,6 +283,9 @@ impl<'a> AgentRunner<'a> {
     pub async fn run_tool(&mut self, tc: &ToolCall, step_label: &str) -> ToolOutput {
         let name = tc.function.name.as_str();
         if let Err(err_msg) = parse_valid_tool_args(&tc.function.arguments) {
+            if let Some(out) = self.save_partial_write(tc, step_label).await {
+                return out;
+            }
             tui_hud::push_notice(
                 self.depth,
                 true,
@@ -251,7 +293,7 @@ impl<'a> AgentRunner<'a> {
             );
             return ToolOutput { text: err_msg, ok: false, mutated: false };
         }
-        if let Some(msg) = self.sources.and_then(|s| s.check_write(name, &tc.function.arguments, &self.allowed)) {
+        if let Some(msg) = self.sources.and_then(|s| s.check_write(name, &tc.function.arguments, &self.allowed, self.direct)) {
             tui_hud::push_notice(self.depth, true, &format!("⚠️ @{} debe leer la fuente citada antes de escribir.", self.agent));
             return ToolOutput { text: msg, ok: false, mutated: false };
         }
@@ -295,8 +337,12 @@ impl<'a> AgentRunner<'a> {
         if let Some(s) = self.sources.filter(|_| out.ok) {
             s.note_tool(name, &tc.function.arguments);
         }
-        if out.ok && matches!(name, "read_file" | "write_file" | "apply_diff") {
-            self.known_files.extend(tool_file(self.workspace, &tc.function.arguments));
+        if out.ok && (name == "read_file" || is_edit_tool(name)) {
+            let file = tool_file(self.workspace, &tc.function.arguments);
+            if let (Some(s), Some(f), true) = (self.sources, &file, is_edit_tool(name)) {
+                s.note_page(f);
+            }
+            self.known_files.extend(file);
         }
         if out.mutated {
             if name == "shell_exec" {
@@ -314,6 +360,34 @@ impl<'a> AgentRunner<'a> {
             preview: out.text.chars().take(600).collect(),
         });
         out
+    }
+
+    /// La respuesta se cortó a mitad de un archivo: guarda las líneas completas que sí llegaron para que
+    /// el modelo siga desde ahí. Tirarlas cuesta minutos de generación en un equipo modesto.
+    async fn save_partial_write(&mut self, tc: &ToolCall, step_label: &str) -> Option<ToolOutput> {
+        let name = tc.function.name.as_str();
+        if !matches!(name, "write_file" | "append_file") || !self.allowed.iter().any(|t| t == "append_file") {
+            return None;
+        }
+        let (path, content) = partial_write(&tc.function.arguments)?;
+        // Media versión nueva no puede reemplazar a un archivo que ya estaba completo
+        if name == "write_file" && self.workspace.join(&path).exists() {
+            return None;
+        }
+        let mut whole = tc.clone();
+        whole.function.arguments = serde_json::json!({ "path": path, "content": content }).to_string();
+        let mut out = Box::pin(self.run_tool(&whole, step_label)).await;
+        if out.ok {
+            tui_hud::push_notice(self.depth, true, &format!("✂️ Respuesta cortada: `{}` guardado hasta donde llegó.", path));
+            let lines: Vec<&str> = content.lines().collect();
+            out.text = format!(
+                "[ARCHIVO INCOMPLETO]: tu respuesta llegó al límite de longitud. Se guardaron en `{}` las {} líneas completas que llegaron; las últimas son:\n{}\nNo las repitas: continúa justo después con `append_file`, en partes más cortas.",
+                path,
+                lines.len(),
+                lines[lines.len().saturating_sub(6)..].join("\n")
+            );
+        }
+        Some(out)
     }
 
     /// `write_file` reemplaza el archivo entero: si ya existe, el agente debe haberlo leído.
@@ -334,6 +408,27 @@ impl<'a> AgentRunner<'a> {
             size
         ))
     }
+}
+
+/// `(ruta, líneas completas)` de unos argumentos de escritura cortados a mitad de `content`.
+fn partial_write(raw: &str) -> Option<(String, String)> {
+    static PATH: OnceLock<Regex> = OnceLock::new();
+    static CONTENT: OnceLock<Regex> = OnceLock::new();
+    let path_re = PATH.get_or_init(|| Regex::new(r#"^\s*\{\s*"path"\s*:\s*("(?:[^"\\]|\\.)*")\s*,"#).unwrap());
+    let content_re = CONTENT.get_or_init(|| Regex::new(r#"^\s*"content"\s*:\s*""#).unwrap());
+    let p = path_re.captures(raw)?;
+    let path: String = serde_json::from_str(&p[1]).ok()?;
+    let rest = &raw[p.get(0)?.end()..];
+    let body = &rest[content_re.find(rest)?.end()..];
+    // Hasta el último salto de línea escapado (o real): lo que sigue puede estar a medias
+    let cut = [body.rfind("\\n"), body.rfind('\n')].into_iter().flatten().max()?;
+    let slashes = body[..cut].chars().rev().take_while(|c| *c == '\\').count();
+    if slashes % 2 == 1 {
+        return None;
+    }
+    let v = repair_json(&format!("{{\"c\":\"{}\"}}", &body[..cut]))?;
+    let text = v["c"].as_str()?.to_string();
+    (text.lines().count() >= 5).then(|| (path, text + "\n"))
 }
 
 /// Ruta canónica del argumento `path` (solo si el archivo existe).

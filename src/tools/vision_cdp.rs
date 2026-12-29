@@ -13,7 +13,7 @@ const BROWSER_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Flags de Chrome headless. El sandbox del renderer se mantiene activo (el contenido es no
 /// confiable); solo se desactiva si `OPENED_AI_CHROME_NO_SANDBOX=1` (p. ej. dentro de Docker como root).
-fn browser_flags() -> Vec<&'static str> {
+pub fn browser_flags() -> Vec<&'static str> {
     let mut f = vec!["--headless=new", "--disable-gpu", "--hide-scrollbars", "--no-first-run", "--disable-extensions"];
     if std::env::var("OPENED_AI_CHROME_NO_SANDBOX").map(|v| v == "1").unwrap_or(false) {
         f.push("--no-sandbox");

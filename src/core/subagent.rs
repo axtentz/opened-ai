@@ -1,4 +1,5 @@
 use crate::config::HarnessConfig;
+use crate::core::autonomy;
 use crate::core::checkpoint::{create_git_checkpoint, files_altered_since, get_git_diff_summary};
 use crate::core::client::{is_user_request, sanitize_tool_calls_for_storage, ChatMessage, LlamaClient};
 use crate::core::events::{self, AgentEvent};
@@ -8,7 +9,7 @@ use crate::core::source_gate::SourceGate;
 use crate::interfaces::tui_hud;
 use crate::skills::match_triggered_skills;
 use crate::tools::mcp_client::{is_mcp_entry, McpSession};
-use crate::tools::{compact_log_output, get_tools_schema, proc};
+use crate::tools::{compact_log_output, get_tools_schema, is_edit_tool, proc, with_companions};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -65,7 +66,7 @@ impl SubagentReport {
     }
 }
 
-fn agent_verify_command(config: &HarnessConfig, agent_verify: &Option<String>) -> Option<String> {
+pub(crate) fn agent_verify_command(config: &HarnessConfig, agent_verify: &Option<String>) -> Option<String> {
     match agent_verify {
         Some(v) if v.trim().is_empty() => None,
         Some(v) => Some(v.clone()),
@@ -75,7 +76,7 @@ fn agent_verify_command(config: &HarnessConfig, agent_verify: &Option<String>) -
 
 /// Ejecuta el comando de verificación configurado por el usuario (no pasa por permisos:
 /// lo definió él). Devuelve `(ok, salida_compacta)`.
-async fn run_verify(workspace: &Path, config: &HarnessConfig, cmd: &str) -> (bool, String) {
+pub(crate) async fn run_verify(workspace: &Path, config: &HarnessConfig, cmd: &str) -> (bool, String) {
     let mut c = proc::shell_command(cmd);
     c.current_dir(workspace);
     let timeout = Duration::from_secs(config.context_budget.shell_timeout_seconds.max(30));
@@ -91,6 +92,15 @@ async fn run_verify(workspace: &Path, config: &HarnessConfig, cmd: &str) -> (boo
 
 const MAX_VERIFY_ATTEMPTS: usize = 2;
 const MAX_LENGTH_CONTINUATIONS: usize = 1;
+
+/// Qué decirle a un modelo cuya respuesta se cortó: si solo llegó a razonar, no hay nada que continuar.
+pub(crate) fn cut_answer_note(content: &str) -> &'static str {
+    if content.trim().is_empty() {
+        "[SISTEMA]: gastaste toda la respuesta razonando y no llegó nada. Decide ya y actúa: usa una herramienta. Si vas a escribir un archivo largo, empieza por la primera parte con `write_file` y sigue con `append_file`."
+    } else {
+        "[SISTEMA]: tu respuesta se cortó por límite de tokens. Continúa exactamente donde quedaste, más conciso."
+    }
+}
 
 /// Ejecuta un Subagente con Contexto Efímero/Desechable.
 /// - Crea una ventana `messages` completamente aislada (se destruye al terminar).
@@ -183,12 +193,17 @@ pub async fn run_subagent_with_sources(
     messages.push(ChatMessage::user(user_payload));
 
     let allowed: Vec<String> =
-        agent_cfg.allowed_tools.iter().filter(|t| !is_mcp_entry(t)).cloned().chain(mcp.names()).collect();
+        with_companions(agent_cfg.allowed_tools.iter().filter(|t| !is_mcp_entry(t)).cloned().chain(mcp.names()).collect());
     let mut tool_schemas = get_tools_schema(&allowed);
     tool_schemas.extend(mcp.schemas.iter().cloned());
     let mut runner = AgentRunner::new(client, config, workspace, agent_name, allowed.clone(), 1);
     runner.mcp = mcp;
     runner.sources = Some(sources);
+    // A un modelo capaz no se le corta el trabajo a medias: más respuesta, más pasos y menos frenos
+    let context = runner.effective_context(&agent_cfg.model).await;
+    runner.direct = autonomy::is_direct(client, config, &agent_cfg.model, context).await;
+    let direct = runner.direct;
+    let max_steps = if direct { agent_cfg.max_iterations * 2 } else { agent_cfg.max_iterations };
     let params = LlmParams {
         model: &agent_cfg.model,
         tools: Some(tool_schemas),
@@ -223,14 +238,14 @@ pub async fn run_subagent_with_sources(
     let mut api_hallucination: Option<(&'static EcosystemApiRule, usize)> = None;
     let mut last_content = String::new();
 
-    for step in 1..=agent_cfg.max_iterations {
+    for step in 1..=max_steps {
         if sources.time_is_up() {
             break;
         }
         steps_used = step;
         tui_hud::set_activity(format!(
             "🤖 @{} (Paso {}/{}) • {}",
-            agent_name, step, agent_cfg.max_iterations, agent_cfg.model
+            agent_name, step, max_steps, agent_cfg.model
         ));
         let resp = runner.call_llm(&mut messages, &params).await?;
         total_tokens = resp.prompt_tokens + resp.completion_tokens;
@@ -251,9 +266,7 @@ pub async fn run_subagent_with_sources(
                 continuations += 1;
                 partial_answer.push_str(&resp.content);
                 messages.push(ChatMessage::assistant_turn(&resp, None));
-                messages.push(ChatMessage::user(
-                    "[SISTEMA]: tu respuesta se cortó por límite de tokens. Continúa exactamente donde quedaste, más conciso.",
-                ));
+                messages.push(ChatMessage::user(cut_answer_note(&resp.content)));
                 continue;
             }
             // Intento de tool call ilegible (JSON roto, etiqueta incompleta): pedir reintento en vez
@@ -299,7 +312,7 @@ pub async fn run_subagent_with_sources(
                     final_deliverable = format!("{}\n[Verificación `{}`: OK]", answer, cmd);
                     break;
                 }
-                if verify_attempts < MAX_VERIFY_ATTEMPTS && step < agent_cfg.max_iterations {
+                if verify_attempts < MAX_VERIFY_ATTEMPTS && step < max_steps {
                     tui_hud::push_notice(1, true, &format!("❌ `{}` falló; devolviendo el error a @{}", cmd, agent_name));
                     messages.push(ChatMessage::assistant(&answer));
                     messages.push(ChatMessage::user(format!(
@@ -327,7 +340,7 @@ pub async fn run_subagent_with_sources(
         malformed_retries = 0;
         messages.push(ChatMessage::assistant_turn(&resp, Some(sanitize_tool_calls_for_storage(&tool_calls))));
 
-        let step_label = format!("paso {}/{}", step, agent_cfg.max_iterations);
+        let step_label = format!("paso {}/{}", step, max_steps);
         let mut made_edit_this_step = false;
         let mut pending_api_nudge: Option<(&'static EcosystemApiRule, usize)> = None;
         for tc in &tool_calls {
@@ -337,7 +350,7 @@ pub async fn run_subagent_with_sources(
                     api_hallucination = None;
                 }
             }
-            let blocked = (name == "apply_diff" || name == "write_file")
+            let blocked = (is_edit_tool(name) && !direct)
                 .then_some(())
                 .and(api_hallucination)
                 .filter(|(_, count)| *count >= 2)
@@ -365,7 +378,7 @@ pub async fn run_subagent_with_sources(
                             pending_api_nudge = Some((rule, next));
                         }
                     }
-                    if (name == "apply_diff" || name == "write_file") && out.ok {
+                    if is_edit_tool(name) && out.ok {
                         made_edit_this_step = true;
                         edits_made += 1;
                     }
@@ -383,23 +396,27 @@ pub async fn run_subagent_with_sources(
             )));
         }
 
-        if edits_expected {
+        if edits_expected && !direct {
             if made_edit_this_step {
                 steps_without_edit = 0;
             } else {
                 steps_without_edit += 1;
-                if should_nudge_edit_stall(true, steps_without_edit, step, agent_cfg.max_iterations) {
+                if should_nudge_edit_stall(true, steps_without_edit, step, max_steps) {
                     tui_hud::push_notice(1, true, &format!("⚠️ @{} lleva {} pasos sin editar.", agent_name, steps_without_edit));
                     messages.push(ChatMessage::user(format!(
                         "[CORRECTIVO INTERNO]: Llevas {} pasos consecutivos inspeccionando o ejecutando sin modificar archivos (paso {}/{}). Deja de explorar y aplica ya tu primer `apply_diff` o `write_file` concreto sobre el archivo objetivo usando rutas relativas al workspace.",
-                        steps_without_edit, step, agent_cfg.max_iterations
+                        steps_without_edit, step, max_steps
                     )));
                 }
             }
         }
 
         // Compactación por umbral del agente (además del presupuesto duro del runtime)
-        if agent_cfg.auto_compact_context.unwrap_or(false) {
+        if direct {
+            if let Some(what) = runner.relieve_direct(&mut messages, &params, resp.prompt_tokens + resp.completion_tokens).await {
+                tui_hud::push_notice(1, false, &format!("· @{}: {}", agent_name, what));
+            }
+        } else if agent_cfg.auto_compact_context.unwrap_or(false) {
             let threshold = match agent_cfg.compact_threshold_tokens {
                 Some(t) => t,
                 // Sin umbral explícito: 16K o el 62% del contexto efectivo si es menor (8-16K)
@@ -427,7 +444,7 @@ pub async fn run_subagent_with_sources(
              1. Qué cambios, archivos o verificaciones concretas lograste completar.\n\
              2. Qué errores exactos (`archivo:línea` y causa) o subtareas quedaron pendientes.\n\
              3. Cuál debe ser el siguiente paso puntual recomendado.",
-            if by_time { "TIEMPO".to_string() } else { format!("{} ITERACIONES", agent_cfg.max_iterations) }
+            if by_time { "TIEMPO".to_string() } else { format!("{} ITERACIONES", max_steps) }
         )));
         let synth = runner
             .call_llm(
@@ -438,11 +455,11 @@ pub async fn run_subagent_with_sources(
         if let Ok(r) = synth {
             total_tokens = r.prompt_tokens + r.completion_tokens;
             if !r.content.trim().is_empty() {
-                final_deliverable = format!("[SÍNTESIS POST-LÍMITE ({} pasos)]:\n{}", agent_cfg.max_iterations, r.content.trim());
+                final_deliverable = format!("[SÍNTESIS POST-LÍMITE ({} pasos)]:\n{}", max_steps, r.content.trim());
             }
         }
         if final_deliverable.trim().is_empty() {
-            final_deliverable = build_fallback_progress_digest(&messages, agent_cfg.max_iterations, &last_content);
+            final_deliverable = build_fallback_progress_digest(&messages, max_steps, &last_content);
         }
     }
 
@@ -461,7 +478,13 @@ pub async fn run_subagent_with_sources(
         ),
     );
 
-    let max_report_chars = effective_max_report_chars(agent_cfg.max_report_chars, &final_deliverable);
+    // Un informe recortado obliga a releer: el límite crece con el contexto de quien lo recibe
+    let global = config.context_budget.max_context_tokens;
+    let room = config.agents.get("ti_manager").map_or(global, |m| m.context_limit(global)) / 10;
+    let max_report_chars = match agent_cfg.max_report_chars {
+        Some(n) => n,
+        None => effective_max_report_chars(None, &final_deliverable).max(room),
+    };
     if final_deliverable.chars().count() > max_report_chars {
         let truncated: String = final_deliverable.chars().take(max_report_chars).collect();
         final_deliverable = format!(
@@ -575,7 +598,7 @@ fn build_fallback_progress_digest(
 fn summarize_tool_args_for_ledger(tool_name: &str, raw_args: &str) -> String {
     let args: Value = serde_json::from_str(raw_args).unwrap_or(Value::Null);
     match tool_name {
-        "write_file" => {
+        "write_file" | "append_file" => {
             let path = args["path"].as_str().unwrap_or("?");
             let bytes = args["content"].as_str().map(|s| s.len()).unwrap_or(0);
             format!("{{\"path\":\"{}\", \"content_bytes\":{}}}", path, bytes)
@@ -608,6 +631,37 @@ fn summarize_tool_args_for_ledger(tool_name: &str, raw_args: &str) -> String {
 pub(crate) const ESCALATION_PREFIX: &str = "[ESCALACIÓN HUMANA";
 const REQUEST_LINE: &str = "- El usuario pidió antes: ";
 const MAX_REQUEST_LINES: usize = 8;
+
+/// Quita del historial el texto de los archivos ya escritos (están en disco), salvo el último: deja el
+/// principio y el final para poder continuarlos.
+pub(crate) fn slim_written_files(messages: &mut [ChatMessage]) -> bool {
+    const KEEP: usize = 6;
+    let mut changed = false;
+    let last = messages.iter().rposition(|m| m.tool_calls.iter().flatten().any(|t| is_edit_tool(&t.function.name)));
+    for (i, m) in messages.iter_mut().enumerate() {
+        if Some(i) == last {
+            continue;
+        }
+        for tc in m.tool_calls.iter_mut().flatten().filter(|t| matches!(t.function.name.as_str(), "write_file" | "append_file")) {
+            let Ok(mut args) = serde_json::from_str::<Value>(&tc.function.arguments) else { continue };
+            let Some(text) = args["content"].as_str() else { continue };
+            let lines: Vec<&str> = text.lines().collect();
+            if lines.len() <= KEEP * 3 {
+                continue;
+            }
+            let short = format!(
+                "{}\n[… {} líneas ya guardadas en el archivo; usa read_file si las necesitas …]\n{}",
+                lines[..KEEP].join("\n"),
+                lines.len() - 2 * KEEP,
+                lines[lines.len() - KEEP..].join("\n")
+            );
+            args["content"] = Value::String(short);
+            tc.function.arguments = args.to_string();
+            changed = true;
+        }
+    }
+    changed
+}
 
 /// Compacta los mensajes intermedios de una sesión larga (subagente o TI Manager)
 /// preservando intactos:
@@ -908,6 +962,40 @@ mod tests {
         assert_eq!(all.matches("TERCERA").count(), 1);
         assert!(msgs.iter().any(|m| is_user_request(m) && m.content.as_deref().unwrap().contains(long.trim())));
         assert!(msgs.len() <= 8, "{}", msgs.len());
+    }
+
+    #[test]
+    fn written_files_leave_the_history_but_what_was_read_stays() {
+        let text: String = (1..=100).map(|i| format!("fila {}\n", i)).collect();
+        let call = |id: &str| ToolCall {
+            id: id.into(),
+            call_type: "function".into(),
+            function: FunctionCall { name: "append_file".into(), arguments: serde_json::json!({ "path": "a.md", "content": text }).to_string() },
+        };
+        let turn = |id: &str| {
+            let mut m = ChatMessage::assistant("");
+            m.tool_calls = Some(vec![call(id)]);
+            m
+        };
+        let mut h = vec![
+            ChatMessage::system("s"),
+            ChatMessage::user("u"),
+            ChatMessage::tool_result("r", "read_file", text.clone()),
+            turn("1"),
+            ChatMessage::tool_result("1", "append_file", "[OK]"),
+            turn("2"),
+            ChatMessage::tool_result("2", "append_file", "[OK]"),
+        ];
+        assert!(slim_written_files(&mut h));
+        let content = |m: &ChatMessage| {
+            let v: Value = serde_json::from_str(&m.tool_calls.as_ref().unwrap()[0].function.arguments).unwrap();
+            v["content"].as_str().unwrap().to_string()
+        };
+        let old = content(&h[3]);
+        assert!(old.starts_with("fila 1\n") && old.ends_with("fila 100") && old.contains("88 líneas") && !old.contains("fila 50"), "{}", old);
+        assert_eq!(content(&h[5]), text, "lo último escrito sigue entero");
+        assert_eq!(h[2].content.as_deref(), Some(text.as_str()));
+        assert!(!slim_written_files(&mut h), "no se recorta dos veces");
     }
 
     #[test]

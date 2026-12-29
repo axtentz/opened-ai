@@ -32,6 +32,69 @@ pub struct PageReport {
     pub notes: Vec<String>,
 }
 
+/// Navegador lanzado para una sesión, con su perfil temporal.
+struct Launched {
+    child: tokio::process::Child,
+    profile: PathBuf,
+    port_rx: tokio::sync::oneshot::Receiver<u16>,
+}
+
+impl Launched {
+    fn start(browser: &Path, base_flags: &[&str]) -> Result<Self, String> {
+        let profile = std::env::temp_dir().join(format!("oai-cdp-{}-{}", std::process::id(), seed() % 1_000_000_007));
+        std::fs::create_dir_all(&profile).map_err(|e| format!("no se pudo crear el perfil temporal {:?}: {}", profile, e))?;
+
+        let mut cmd = tokio::process::Command::new(browser);
+        cmd.args(base_flags)
+            .arg("--remote-debugging-port=0")
+            .arg(format!("--user-data-dir={}", profile.display()))
+            .args(["--no-default-browser-check", "--disable-background-networking", "--mute-audio", "about:blank"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        proc::isolate_process_group(&mut cmd);
+        let mut child = cmd.spawn().map_err(|e| format!("no se pudo lanzar {:?}: {}", browser, e))?;
+
+        // Chromium anuncia "DevTools listening on ws://127.0.0.1:PUERTO/..." por stderr. Se lee en una
+        // tarea aparte (drenando el pipe para que nunca se bloquee) y, como respaldo, se mira el archivo
+        // `DevToolsActivePort` del perfil (no visible si el navegador corre confinado, p. ej. snap).
+        let (port_tx, port_rx) = tokio::sync::oneshot::channel::<u16>();
+        if let Some(stderr) = child.stderr.take() {
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(stderr).lines();
+                let mut tx = Some(port_tx);
+                while let Ok(Some(line)) = lines.next_line().await {
+                    if let Some(port) = port_from_devtools_line(&line) {
+                        if let Some(t) = tx.take() {
+                            let _ = t.send(port);
+                        }
+                    }
+                }
+            });
+        }
+        Ok(Self { child, profile, port_rx })
+    }
+
+    async fn connect(&mut self) -> Result<Cdp, String> {
+        let port = wait_devtools_port(&self.profile, &mut self.port_rx).await?;
+        let ws_url = page_ws_url(port).await?;
+        let mut cdp = Cdp { ws: WsClient::connect(&ws_url).await?, next_id: 0, events: Vec::new() };
+        for domain in ["Page.enable", "Runtime.enable", "Log.enable"] {
+            cdp.call(domain, json!({})).await?;
+        }
+        Ok(cdp)
+    }
+
+    async fn close(mut self) {
+        if let Some(p) = self.child.id() {
+            proc::kill_tree(p);
+        }
+        let _ = self.child.kill().await;
+        remove_profile(&self.profile).await;
+    }
+}
+
 /// Abre `url` en el navegador con el viewport emulado, mide el DOM y captura la pantalla.
 pub async fn inspect_page(
     browser: &Path,
@@ -42,71 +105,165 @@ pub async fn inspect_page(
     full_page: bool,
     timeout: Duration,
 ) -> Result<PageReport, String> {
-    let profile = std::env::temp_dir().join(format!("oai-cdp-{}-{}", std::process::id(), seed() % 1_000_000_007));
-    std::fs::create_dir_all(&profile).map_err(|e| format!("no se pudo crear el perfil temporal {:?}: {}", profile, e))?;
-
-    let mut cmd = tokio::process::Command::new(browser);
-    cmd.args(base_flags)
-        .arg("--remote-debugging-port=0")
-        .arg(format!("--user-data-dir={}", profile.display()))
-        .args(["--no-default-browser-check", "--disable-background-networking", "--mute-audio", "about:blank"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    proc::isolate_process_group(&mut cmd);
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("no se pudo lanzar {:?}: {}", browser, e))?;
-    let pid = child.id();
-
-    // Chromium anuncia "DevTools listening on ws://127.0.0.1:PUERTO/..." por stderr. Se lee en una
-    // tarea aparte (drenando el pipe para que nunca se bloquee) y, como respaldo, se mira el archivo
-    // `DevToolsActivePort` del perfil (no visible si el navegador corre confinado, p. ej. snap).
-    let (port_tx, port_rx) = tokio::sync::oneshot::channel::<u16>();
-    if let Some(stderr) = child.stderr.take() {
-        tokio::spawn(async move {
-            let mut lines = BufReader::new(stderr).lines();
-            let mut tx = Some(port_tx);
-            while let Ok(Some(line)) = lines.next_line().await {
-                if let Some(port) = port_from_devtools_line(&line) {
-                    if let Some(t) = tx.take() {
-                        let _ = t.send(port);
-                    }
-                }
-            }
-        });
-    }
-
-    let result = match tokio::time::timeout(timeout, session(&profile, port_rx, url, vp, settle_ms, full_page)).await {
+    let mut b = Launched::start(browser, base_flags)?;
+    let result = match tokio::time::timeout(timeout, session(&mut b, url, vp, settle_ms, full_page)).await {
         Ok(r) => r,
         Err(_) => Err(format!("timeout de {} s inspeccionando la página", timeout.as_secs())),
     };
-
-    if let Some(p) = pid {
-        proc::kill_tree(p);
-    }
-    let _ = child.kill().await;
-    remove_profile(&profile).await;
+    b.close().await;
     result
 }
 
+/// Resultado de abrir y usar una página sin ningún modelo de por medio.
+#[derive(Default)]
+pub struct UseReport {
+    pub broken: Vec<String>,
+    /// Botones que no producen ningún efecto observable.
+    pub inert: Vec<String>,
+    /// Peticiones a otros servidores que fallaron: puede ser un servicio apagado, no un error de la página.
+    pub external: Vec<String>,
+    pub buttons: usize,
+}
+
+/// Abre la página en escritorio y móvil, la mide y pulsa sus botones.
+pub async fn check_page(browser: &Path, base_flags: &[&str], url: &str, settle_ms: u64, timeout: Duration) -> Result<UseReport, String> {
+    let mut b = Launched::start(browser, base_flags)?;
+    let result = match tokio::time::timeout(timeout, use_page(&mut b, url, settle_ms)).await {
+        Ok(r) => r,
+        Err(_) => Err(format!("la comprobación no acabó en {} s", timeout.as_secs())),
+    };
+    b.close().await;
+    result
+}
+
+async fn use_page(b: &mut Launched, url: &str, settle_ms: u64) -> Result<UseReport, String> {
+    let mut cdp = b.connect().await?;
+    let mut out = UseReport::default();
+    let mut errors: Vec<String> = Vec::new();
+    for (label, w, h, mobile) in [("móvil (390 px)", 390, 844, true), ("escritorio (1440 px)", 1440, 900, false)] {
+        cdp.open(url, w, h, mobile, settle_ms).await?;
+        let m = cdp.eval(MEASURE_JS).await?;
+        if is_blank(&m) {
+            out.broken.push(format!("PÁGINA EN BLANCO en {}: no se ve ningún texto ni imagen (revisa qué oculta el contenido, p. ej. `display: none` en html o body)", label));
+        }
+        let (cw, sw) = (m["client_width"].as_f64().unwrap_or(0.0), m["scroll_width"].as_f64().unwrap_or(0.0));
+        if sw > cw + 1.0 {
+            let who: Vec<&str> = m["overflowing"]["examples"].as_array().into_iter().flatten().filter_map(|x| x.as_str()).take(3).collect();
+            out.broken.push(format!("en {} el contenido se sale: {} px en {} px. {}", label, sw, cw, who.join("; ")));
+        }
+        if !mobile {
+            let list = |k: &str| m[k].as_array().into_iter().flatten().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(", ");
+            for (k, what) in [("broken_anchors", "enlaces internos a un destino que no existe"), ("broken_images", "imágenes que no cargan")] {
+                if !list(k).is_empty() {
+                    out.broken.push(format!("{}: {}", what, list(k)));
+                }
+            }
+        }
+        for e in console_errors(&cdp.events) {
+            if !errors.contains(&e) {
+                errors.push(e);
+            }
+        }
+    }
+    // Todos seguidos; los que no reaccionan se repiten uno a uno en la página recién cargada, con más
+    // tiempo: el efecto puede tardar o depender de lo que hizo el botón anterior.
+    let mut suspects: Vec<u64> = Vec::new();
+    let mut todo = "null".to_string();
+    // Un filtro o una pestaña esconde botones que aún no se han pulsado: van en otra vuelta
+    for round in 0..4 {
+        if round > 0 {
+            cdp.open(url, 1440, 900, false, settle_ms.min(600)).await?;
+        }
+        cdp.events.clear();
+        let r = cdp.eval(&press_js(&todo, 150)).await?;
+        out.buttons += r["pressed"].as_u64().unwrap_or(0) as usize;
+        suspects.extend(r["inert"].as_array().into_iter().flatten().filter_map(|v| v["i"].as_u64()));
+        for e in console_errors(&cdp.events) {
+            if !errors.iter().any(|x| x.starts_with(&e)) {
+                errors.push(format!("{} (al pulsar los botones)", e));
+            }
+        }
+        if r["pressed"] == 0 || r["left"].as_array().is_none_or(|l| l.is_empty()) {
+            break;
+        }
+        todo = r["left"].to_string();
+    }
+    for i in suspects.into_iter().take(8) {
+        cdp.open(url, 1440, 900, false, settle_ms.min(600)).await?;
+        let again = cdp.eval(&press_js(&format!("[{}]", i), 700)).await?;
+        if let Some(name) = again["inert"][0]["name"].as_str() {
+            out.inert.push(format!("«{}»", name));
+        }
+    }
+    let own = url.split('/').take(3).collect::<Vec<_>>().join("/");
+    let (external, own_errors): (Vec<String>, Vec<String>) = errors.into_iter().partition(|e| e.starts_with("network: ") && !e.contains(&own));
+    out.external = external;
+    out.broken.extend(own_errors.into_iter().map(|e| format!("error en la consola: {}", e)));
+    Ok(out)
+}
+
+fn is_blank(m: &Value) -> bool {
+    m["error"].is_null() && m["text_elements"].as_u64() == Some(0) && m["visible_media"].as_u64() == Some(0)
+}
+
+/// Pulsa los botones visibles (todos, o los índices de la lista `only`). Devuelve los que no cambian nada
+/// (`inert`) y los que quedaron escondidos antes de llegar a ellos (`left`).
+fn press_js(only: &str, wait_ms: u64) -> String {
+    PRESS_JS.replace("__ONLY__", only).replace("__WAIT__", &wait_ms.to_string())
+}
+
+const PRESS_JS: &str = r##"(async () => {
+  const only = __ONLY__, wait = (ms) => new Promise((r) => setTimeout(r, ms));
+  let hit = false;
+  for (const k of ['alert', 'confirm', 'prompt', 'open', 'print']) window[k] = () => { hit = true; return k === 'confirm' ? false : null; };
+  // Pulsar «Borrar» o «Enviar» no debe cambiar datos de verdad: solo salen las lecturas
+  const reads = (m) => /^(GET|HEAD)$/i.test(m || 'GET');
+  const realFetch = window.fetch;
+  window.fetch = (u, o) => { hit = true; return reads((o && o.method) || (u && u.method)) ? realFetch.call(window, u, o) : Promise.resolve(new Response('{}', { status: 200 })); };
+  const X = XMLHttpRequest.prototype, xOpen = X.open, xSend = X.send;
+  X.open = function (m, ...r) { this.__reads = reads(m); return xOpen.call(this, m, ...r); };
+  X.send = function (d) { hit = true; if (this.__reads) return xSend.call(this, d); };
+  navigator.sendBeacon = () => { hit = true; return true; };
+  HTMLFormElement.prototype.submit = function () { hit = true; };
+  try { navigator.clipboard.writeText = async () => { hit = true; }; } catch (e) {}
+  try { const p = HTMLMediaElement.prototype.play; HTMLMediaElement.prototype.play = function () { hit = true; return p.call(this); }; } catch (e) {}
+  window.addEventListener('submit', (e) => { hit = true; e.preventDefault(); });
+  window.addEventListener('hashchange', () => { hit = true; });
+  const state = () => {
+    let s = document.documentElement.outerHTML.replace(/<script[\s\S]*?<\/script>/g, '') + scrollX + ',' + scrollY + document.title + localStorage.length;
+    for (const x of document.querySelectorAll('input,select,textarea')) s += '|' + x.value + x.checked;
+    for (const x of Array.from(document.querySelectorAll('canvas')).slice(0, 3)) try { s += x.toDataURL(); } catch (e) {}
+    return s;
+  };
+  const chosen = (b) => ['aria-pressed', 'aria-selected', 'aria-current'].some((a) => { const v = b.getAttribute(a); return v && v !== 'false'; })
+    || /(^|[\s_-])(is-)?(active|activo|activa|selected|current)(\s|$)/i.test(typeof b.className === 'string' ? b.className : '');
+  const all = Array.from(document.querySelectorAll('button, [role="button"], input[type="button"]'));
+  const inert = [], left = []; let pressed = 0;
+  const shown = all.map((b) => b.getClientRects().length > 0);
+  for (let i = 0; i < all.length && pressed < 40; i++) {
+    const b = all[i];
+    if (!shown[i] || (only && !only.includes(i))) continue;
+    if (!b.isConnected || !b.getClientRects().length) { left.push(i); continue; }
+    if (b.disabled || chosen(b)) continue;
+    hit = false; pressed++;
+    const before = state();
+    b.click();
+    await wait(__WAIT__);
+    if (!hit && state() === before) inert.push({ i, name: (b.innerText || b.value || b.getAttribute('aria-label') || b.id || b.className || 'sin texto').trim().replace(/\s+/g, ' ').slice(0, 40) });
+  }
+  return { pressed, inert, left };
+})()"##;
+
 async fn session(
-    profile: &Path,
-    mut port_rx: tokio::sync::oneshot::Receiver<u16>,
+    browser: &mut Launched,
     url: &str,
     vp: &ViewportSpec,
     settle_ms: u64,
     full_page: bool,
 ) -> Result<PageReport, String> {
-    let port = wait_devtools_port(profile, &mut port_rx).await?;
-    let ws_url = page_ws_url(port).await?;
-    let mut cdp = Cdp { ws: WsClient::connect(&ws_url).await?, next_id: 0, events: Vec::new() };
+    let mut cdp = browser.connect().await?;
     let mut notes = Vec::new();
 
-    cdp.call("Page.enable", json!({})).await?;
-    cdp.call("Runtime.enable", json!({})).await?;
-    cdp.call("Log.enable", json!({})).await?;
     cdp.call(
         "Emulation.setDeviceMetricsOverride",
         json!({ "width": vp.width, "height": vp.height, "deviceScaleFactor": vp.scale, "mobile": vp.mobile }),
@@ -294,6 +451,9 @@ pub fn format_measurements(m: &Value, vp_label: &str, vp: &ViewportSpec, console
             .unwrap_or_default()
     };
 
+    if is_blank(m) {
+        out.push_str("- Contenido visible: ❌ PÁGINA EN BLANCO, no se ve ningún texto ni imagen. Lo demás no se puede dar por bueno: arregla primero lo que oculta el contenido.\n");
+    }
     let cw = n(&m["client_width"]);
     let sw = n(&m["scroll_width"]);
     let overflow_count = n(&m["overflowing"]["count"]);
@@ -344,6 +504,8 @@ pub fn format_measurements(m: &Value, vp_label: &str, vp: &ViewportSpec, console
             unknown_note,
             examples(&m["low_contrast"])
         ));
+    } else if texts == 0.0 {
+        out.push_str("- Contraste WCAG AA: sin medir (no hay textos visibles)\n");
     } else {
         out.push_str(&format!("- Contraste WCAG AA: ✅ {} textos medidos, 0 fallos{}\n", texts, unknown_note));
     }
@@ -455,7 +617,7 @@ const MEASURE_JS: &str = r##"(() => {
   const rgb = (c) => 'rgb(' + c.slice(0, 3).map(Math.round).join(',') + ')';
 
   const overflowing = [], offscreen = [], low = [], small = [], targets = [], hidden = [];
-  let texts = 0, unknown = 0, scanned = 0, worst = null;
+  let media = 0, texts = 0, unknown = 0, scanned = 0, worst = null;
   const all = body ? body.querySelectorAll('*') : [];
   for (const el of all) {
     if (++scanned > 5000) break;
@@ -465,6 +627,7 @@ const MEASURE_JS: &str = r##"(() => {
     if (cs.display === 'none' || cs.visibility === 'hidden') continue;
     const r = el.getBoundingClientRect();
     if (r.width === 0 && r.height === 0) continue;
+    if (/^(IMG|SVG|CANVAS|VIDEO|IFRAME|INPUT|OBJECT)$/i.test(tag)) media++;
 
     const crossesRight = r.right > vw + 1 && r.left < vw - 1;
     const crossesLeft = r.left < -1 && r.right > 1;
@@ -531,6 +694,7 @@ const MEASURE_JS: &str = r##"(() => {
     overflowing: { count: overflowing.length, examples: ex(overflowing, (o) => desc(o.el) + ' → ocupa de ' + o.left + 'px a ' + o.right + 'px (viewport ' + vw + 'px)', 5) },
     offscreen_count: offscreen.length,
     text_elements: texts,
+    visible_media: media,
     contrast_unknown: unknown,
     min_contrast: worst ? desc(worst.el) + ' ' + worst.ratio + ':1 (' + worst.fg + ' sobre ' + worst.bg + ', ' + worst.fs + 'px)' : '',
     low_contrast: { count: low.length, examples: ex(low, (o) => desc(o.el) + ' ' + o.ratio + ':1 (mínimo ' + o.need + ') ' + o.fg + ' sobre ' + o.bg, 5) },
@@ -555,6 +719,27 @@ struct Cdp {
 }
 
 impl Cdp {
+    /// Carga la página desde cero con ese tamaño de pantalla.
+    async fn open(&mut self, url: &str, width: u32, height: u32, mobile: bool, settle_ms: u64) -> Result<(), String> {
+        self.call("Emulation.setDeviceMetricsOverride", json!({ "width": width, "height": height, "deviceScaleFactor": 1, "mobile": mobile })).await?;
+        self.events.clear();
+        let nav = self.call("Page.navigate", json!({ "url": url })).await?;
+        if let Some(err) = nav["errorText"].as_str().filter(|s| !s.is_empty()) {
+            return Err(format!("el navegador no pudo cargar {}: {}", url, err));
+        }
+        self.wait_event("Page.loadEventFired", LOAD_TIMEOUT).await;
+        tokio::time::sleep(Duration::from_millis(settle_ms)).await;
+        Ok(())
+    }
+
+    async fn eval(&mut self, js: &str) -> Result<Value, String> {
+        let r = self.call("Runtime.evaluate", json!({ "expression": js, "returnByValue": true, "awaitPromise": true })).await?;
+        match r.get("exceptionDetails") {
+            Some(ex) => Err(ex["exception"]["description"].as_str().or(ex["text"].as_str()).unwrap_or("excepción al medir").to_string()),
+            None => Ok(r["result"]["value"].clone()),
+        }
+    }
+
     async fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
         self.next_id += 1;
         let id = self.next_id;

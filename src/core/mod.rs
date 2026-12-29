@@ -1,4 +1,5 @@
 pub mod agent_spec;
+pub mod autonomy;
 pub mod checkpoint;
 pub mod client;
 pub mod events;

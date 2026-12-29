@@ -3,6 +3,7 @@ pub mod cdp;
 pub mod diagnostics;
 pub mod fsutil;
 pub mod mcp_client;
+pub mod page_check;
 pub mod proc;
 pub mod static_server;
 pub mod vision_cdp;
@@ -27,6 +28,7 @@ pub const ALL_TOOLS: &[&str] = &[
     "list_files",
     "read_file",
     "write_file",
+    "append_file",
     "apply_diff",
     "search_code",
     "find_files",
@@ -46,6 +48,21 @@ pub const ALL_TOOLS: &[&str] = &[
     "vision_inspect",
 ];
 
+pub fn is_edit_tool(name: &str) -> bool {
+    matches!(name, "write_file" | "append_file" | "apply_diff")
+}
+
+/// Quien puede crear archivos puede también continuarlos: sin `append_file`, un archivo largo que no
+/// cabe en una respuesta obliga a reescribirlo entero cada vez.
+pub fn with_companions(mut allowed: Vec<String>) -> Vec<String> {
+    if let Some(i) = allowed.iter().position(|t| t == "write_file") {
+        if !allowed.iter().any(|t| t == "append_file") {
+            allowed.insert(i + 1, "append_file".into());
+        }
+    }
+    allowed
+}
+
 /// Contexto de ejecución de una herramienta para un agente concreto.
 pub struct ToolCtx<'a> {
     pub workspace: &'a Path,
@@ -60,6 +77,10 @@ impl ToolCtx<'_> {
     }
     fn resolve(&self, raw: &str, access: Access) -> Result<PathBuf, String> {
         sandbox::resolve(self.workspace, raw, access, &self.extra_read())
+    }
+    fn context_tokens(&self) -> usize {
+        let global = self.config.context_budget.max_context_tokens;
+        self.config.agents.get(self.agent).map_or(global, |a| a.context_limit(global))
     }
     fn rel(&self, p: &Path) -> String {
         sandbox::display_rel(self.workspace, p)
@@ -183,12 +204,27 @@ pub fn get_tools_schema(allowed_tools: &[String]) -> Vec<Value> {
                 "type": "function",
                 "function": {
                     "name": "write_file",
-                    "description": "Crea o sobrescribe un archivo completo.",
+                    "description": "Crea o sobrescribe un archivo completo. Si es largo, escribe la primera parte y sigue con `append_file`.",
                     "parameters": {
                         "type": "object",
                         "properties": {
                             "path": { "type": "string", "description": "Ruta del archivo" },
                             "content": { "type": "string", "description": "Contenido completo a escribir" }
+                        },
+                        "required": ["path", "content"]
+                    }
+                }
+            }),
+            "append_file" => json!({
+                "type": "function",
+                "function": {
+                    "name": "append_file",
+                    "description": "Añade texto al final de un archivo existente, sin reescribir lo anterior.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string", "description": "Ruta del archivo" },
+                            "content": { "type": "string", "description": "Texto que se añade al final" }
                         },
                         "required": ["path", "content"]
                     }
@@ -539,10 +575,11 @@ pub async fn execute_tool(ctx: &ToolCtx<'_>, tool_name: &str, raw_args: &str) ->
                 Err(e) => return ToolOutput::err(e),
             };
             let start = args["start_line"].as_u64().unwrap_or(1).max(1) as usize;
-            let end_req = args["end_line"].as_u64().map(|e| e as usize).unwrap_or(start + 199);
-            ToolOutput::from_text(read_file_numbered(&file_path, &file_path.display().to_string(), start, end_req))
+            let limits = ReadLimits::for_context(ctx.context_tokens());
+            let end_req = args["end_line"].as_u64().map_or(start.saturating_add(limits.lines - 1), |e| e as usize);
+            ToolOutput::from_text(read_file_numbered(&file_path, &file_path.display().to_string(), start, end_req, &limits))
         }
-        "write_file" => {
+        "write_file" | "append_file" => {
             let Some(p_str) = args["path"].as_str() else {
                 return ToolOutput::err("[ERROR]: Falta el parámetro 'path'");
             };
@@ -556,10 +593,17 @@ pub async fn execute_tool(ctx: &ToolCtx<'_>, tool_name: &str, raw_args: &str) ->
                 Err(e) => return ToolOutput::err(e),
             };
             let rel = ctx.rel(&file_path);
-            if let Err(e) = sandbox::enforce(sandbox::classify_write(), ctx.approval("write_file", &rel)).await {
+            if let Err(e) = sandbox::enforce(sandbox::classify_write(), ctx.approval(tool_name, &rel)).await {
                 return ToolOutput::err(e);
             }
             let bytes = match fsutil::read_text(&file_path) {
+                Ok(orig) if tool_name == "append_file" => {
+                    let sep = if orig.content.is_empty() || orig.content.ends_with('\n') || content.starts_with('\n') { "" } else { "\n" };
+                    fsutil::encode_like(&orig, &format!("{}{}{}", orig.content, sep, content.replace("\r\n", "\n")))
+                }
+                Err(e) if tool_name == "append_file" && file_path.exists() => {
+                    return ToolOutput::err(format!("[ERROR leyendo {}]: {}; no se añadió nada.", rel, e));
+                }
                 Ok(orig) => fsutil::encode_like(&orig, &content.replace("\r\n", "\n")),
                 Err(_) => content.as_bytes().to_vec(),
             };
@@ -567,9 +611,12 @@ pub async fn execute_tool(ctx: &ToolCtx<'_>, tool_name: &str, raw_args: &str) ->
                 Ok(_) => {
                     let diag = diagnostics::run_post_edit_diagnostics(ctx.workspace, &file_path).await;
                     ToolOutput::ok(format!(
-                        "[OK] Archivo escrito exitosamente: {} ({} bytes)\n{}",
+                        "[OK] {}: {} (el archivo tiene {} líneas, {} bytes; acaba en «{}»)\n{}",
+                        if tool_name == "append_file" { "Texto añadido" } else { "Archivo escrito" },
                         file_path.display(),
+                        String::from_utf8_lossy(&bytes).lines().count(),
                         bytes.len(),
+                        ending(content),
                         diag
                     ))
                     .mutated()
@@ -808,10 +855,32 @@ async fn apply_diff_tool(ctx: &ToolCtx<'_>, args: &Value) -> ToolOutput {
     }
 }
 
-const READ_MAX_LINE_CHARS: usize = 400;
-const READ_MAX_TOTAL_CHARS: usize = 16_000;
+/// Cuánto devuelve `read_file` de una vez, según el contexto del agente. Con una ventana amplia, leer
+/// por trozos o con las líneas cortadas cuesta más pasos que leer el archivo entero.
+struct ReadLimits {
+    lines: usize,
+    line_chars: usize,
+    total_chars: usize,
+}
 
-fn read_file_numbered(file_path: &Path, rel: &str, start: usize, end_req: usize) -> String {
+impl ReadLimits {
+    fn for_context(tokens: usize) -> Self {
+        let wide = tokens >= 24_000;
+        Self {
+            lines: if wide { 2000 } else { 200 },
+            line_chars: if wide { 4000 } else { 800 },
+            total_chars: (tokens * 6 / 10).clamp(16_000, 48_000),
+        }
+    }
+}
+
+/// Final de lo escrito, en una línea: si el texto se cortó por el camino, el modelo lo ve enseguida.
+fn ending(content: &str) -> String {
+    let flat: Vec<char> = content.trim_end().chars().collect();
+    flat[flat.len().saturating_sub(60)..].iter().collect::<String>().replace(['\n', '\r'], "⏎")
+}
+
+fn read_file_numbered(file_path: &Path, rel: &str, start: usize, end_req: usize, limits: &ReadLimits) -> String {
     let text = match fsutil::read_text(file_path) {
         Ok(t) => t.content,
         Err(e) => return format!("[ERROR leyendo {}]: {}", rel, e),
@@ -825,17 +894,17 @@ fn read_file_numbered(file_path: &Path, rel: &str, start: usize, end_req: usize)
     let e_idx = end_req.max(s_idx + 1).min(total);
     let mut out = format!("Archivo: {} (Mostrando líneas {}..{} de {})\n", rel, s_idx + 1, e_idx, total);
     for (k, line) in lines[s_idx..e_idx].iter().enumerate() {
-        let shown: String = if line.chars().count() > READ_MAX_LINE_CHARS {
-            let head: String = line.chars().take(READ_MAX_LINE_CHARS).collect();
-            format!("{}…[+{} chars]", head, line.chars().count() - READ_MAX_LINE_CHARS)
+        let shown: String = if line.chars().count() > limits.line_chars {
+            let head: String = line.chars().take(limits.line_chars).collect();
+            format!("{}…[+{} chars]", head, line.chars().count() - limits.line_chars)
         } else {
             (*line).to_string()
         };
         out.push_str(&format!("{:4} | {}\n", s_idx + k + 1, shown));
-        if out.len() > READ_MAX_TOTAL_CHARS {
+        if out.len() > limits.total_chars {
             out.push_str(&format!(
-                "... [corte por tamaño en la línea {}; pide un rango menor]\n",
-                s_idx + k + 1
+                "... [corte por tamaño: sigue con start_line {}]\n",
+                s_idx + k + 2
             ));
             break;
         }
