@@ -184,7 +184,7 @@ impl<'a> AgentRunner<'a> {
 
     /// Alivio del contexto de un modelo que trabaja por su cuenta: primero suelta lo que ya está en
     /// disco y solo resume el resto si no basta. Resumir de más obliga a releer las fuentes.
-    pub async fn relieve_direct(&self, messages: &mut Vec<ChatMessage>, p: &LlmParams<'_>, used: usize) -> Option<&'static str> {
+    pub async fn relieve_direct(&mut self, messages: &mut Vec<ChatMessage>, p: &LlmParams<'_>, used: usize) -> Option<&'static str> {
         let limit = self.prompt_budget(p.model, p.max_tokens, &p.tools).await * 9 / 10;
         let before = estimate_tokens(messages);
         if used.max(before) < limit {
@@ -196,12 +196,13 @@ impl<'a> AgentRunner<'a> {
             return Some("archivos ya escritos retirados del contexto");
         }
         compact_history_keeping(messages, limit / 4);
+        self.loop_guard.note_compaction();
         Some("historial resumido")
     }
 
     /// Llama al LLM con control de presupuesto y un reintento tras compactar si el servidor
     /// reporta desborde de contexto.
-    pub async fn call_llm(&self, messages: &mut Vec<ChatMessage>, p: &LlmParams<'_>) -> Result<LlmResponse> {
+    pub async fn call_llm(&mut self, messages: &mut Vec<ChatMessage>, p: &LlmParams<'_>) -> Result<LlmResponse> {
         let strip = self.config.context_budget.strip_historical_thinking;
         if !self.config.context_budget.return_reasoning {
             drop_old_reasoning(messages, 0);
@@ -210,6 +211,7 @@ impl<'a> AgentRunner<'a> {
         }
         let budget = self.prompt_budget(p.model, p.max_tokens, &p.tools).await;
         if Self::fit_to_budget(messages, budget) {
+            self.loop_guard.note_compaction();
             tui_hud::push_notice(
                 self.depth,
                 false,
@@ -269,6 +271,7 @@ impl<'a> AgentRunner<'a> {
                     attempt += 1;
                     tui_hud::push_notice(self.depth, true, "⚠️ Contexto excedido en el servidor; compactando y reintentando.");
                     // 1er reintento a la mitad del presupuesto, 2º a un cuarto
+                    self.loop_guard.note_compaction();
                     Self::fit_to_budget(messages, budget >> attempt);
                     if messages.len() >= 6 {
                         compact_ephemeral_history(messages);
@@ -351,6 +354,7 @@ impl<'a> AgentRunner<'a> {
             }
             self.known_files.extend(file);
         }
+        self.loop_guard.note_result(name, &tc.function.arguments, &out.text, out.ok);
         if out.mutated {
             if name == "shell_exec" {
                 self.loop_guard.note_shell();

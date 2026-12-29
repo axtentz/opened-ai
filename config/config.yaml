@@ -41,8 +41,9 @@ context_budget:
   auto_git_checkpoint: true
   # Traza JSONL de llamadas LLM y herramientas en .harness/traces/ (depuración y replay)
   trace: true
-  # Minutos por petición (0 = sin límite). Al acercarse, cierra con un informe. CLI: oai run --max-minutes 30
-  max_minutes: 0
+  # Minutos por petición (0 = sin límite). Sin este valor: sin límite en el chat y 120 cuando nadie está
+  # delante (oai run, MCP, proxy). Al acercarse, cierra con un informe. CLI: oai run --max-minutes 30
+  # max_minutes: 120
 
 # ==============================================================================
 # PERMISOS (sandbox): las rutas siempre quedan confinadas al workspace.
@@ -149,7 +150,7 @@ agents:
     disposable_context: false
     temperature: 0.2
     max_tokens: 4096
-    # 0 = Ilimitado (protegido por auto-compactación, barra de avance y control anti-divagación)
+    # 0 = Ilimitado (solo se detiene ante un bucle demostrado o por tiempo si nadie está delante)
     max_iterations: 0
     auto_compact_context: true
     compact_threshold_tokens: 40960

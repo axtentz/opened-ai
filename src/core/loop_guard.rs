@@ -1,7 +1,8 @@
 use crate::core::client::{next_call_id, FunctionCall, ToolCall};
 use regex::Regex;
 use serde_json::{Map, Value};
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::OnceLock;
 
 fn re_tool_call_tag() -> &'static Regex {
@@ -246,54 +247,105 @@ fn signature(tool_name: &str, arguments: &str) -> String {
     format!("{}::{}", tool_name, canon)
 }
 
-const WINDOW: usize = 8;
+const WINDOW: usize = 16;
+/// Consultar el registro de un proceso que aún arranca da lo mismo varias veces sin ser un bucle.
+const POLL_REPEATS: usize = 6;
+/// Un bloqueo pesa como varias llamadas que no aportaron nada; al llegar al total, el bucle está demostrado.
+const BLOCK_WEIGHT: usize = 5;
+const STUCK_AT: usize = 20;
 
-/// Detector de bucles (Loop & Entropy Guard).
-/// - Bloquea la (`max_repeats`+1)-ésima llamada idéntica dentro de las últimas 8 llamadas
-///   (cubre repeticiones consecutivas y bucles alternados A-B-A-B).
-/// - Una mutación exitosa (`apply_diff`, `write_file`, `shell_exec`…) limpia la ventana:
-///   releer un archivo después de editarlo es legítimo.
+struct Call {
+    sig: String,
+    result: Option<u64>,
+    applied_edit: bool,
+}
+
+/// Huella de un resultado. Lo que tardó un comando cambia en cada ejecución y no es información nueva.
+fn result_hash(text: &str) -> u64 {
+    static R: OnceLock<Regex> = OnceLock::new();
+    let re = R.get_or_init(|| Regex::new(r"(?i)\b\d+(?:[.,]\d+)?\s?(?:ms|s|secs?|seconds|segundos)\b|\b\d{1,2}:\d{2}:\d{2}(?:[.,]\d+)?\b").unwrap());
+    let mut h = DefaultHasher::new();
+    re.replace_all(text, "#").hash(&mut h);
+    h.finish()
+}
+
+/// Detector de bucles. No cuenta turnos ni opina sobre el ritmo del modelo: solo actúa cuando la misma
+/// acción ya dio el mismo resultado.
+/// - Bloquea la (`max_repeats`+1)-ésima llamada idéntica si las anteriores devolvieron lo mismo
+///   (también en bucles alternados A-B-A-B).
+/// - Un cambio de archivos olvida las lecturas: releer después de editar es legítimo. No olvida las
+///   ediciones ya aplicadas: escribir una y otra vez lo mismo también es un bucle.
 pub struct LoopGuard {
-    recent: VecDeque<String>,
+    recent: VecDeque<Call>,
+    seen: HashSet<(String, u64)>,
     max_repeats: usize,
+    /// Peso de lo hecho desde la última novedad.
+    stale: usize,
 }
 
 impl LoopGuard {
     pub fn new(max_repeats: usize) -> Self {
-        Self {
-            recent: VecDeque::with_capacity(WINDOW),
-            max_repeats: max_repeats.max(1),
-        }
+        Self { recent: VecDeque::with_capacity(WINDOW), seen: HashSet::new(), max_repeats: max_repeats.max(1), stale: 0 }
     }
 
     /// Registra una llamada y devuelve `Err(mensaje_correctivo)` si detecta un bucle.
     pub fn check_call(&mut self, tool_name: &str, arguments: &str) -> Result<(), String> {
         let sig = signature(tool_name, arguments);
-        let in_window = self.recent.iter().filter(|s| **s == sig).count();
-
-        if in_window >= self.max_repeats {
+        let limit = if tool_name == "bg_logs" { POLL_REPEATS } else { self.max_repeats };
+        let results: Vec<Option<u64>> = self.recent.iter().rev().filter(|c| c.sig == sig).map(|c| c.result).take(limit).collect();
+        if results.len() == limit && results.iter().all(|r| *r == results[0]) {
+            self.stale += BLOCK_WEIGHT;
             return Err(format!(
-                "[LOOP GUARD BLOQUEADO]: Ya invocaste `{}` con exactamente los mismos argumentos {} veces recientes. \
-                 Cambia de enfoque, verifica los parámetros o concluye tu reporte.",
-                tool_name,
-                in_window + 1
+                "[LOOP GUARD BLOQUEADO]: ya hiciste `{}` con estos mismos argumentos {} veces y el resultado fue el mismo; no se repitió. \
+                 Usa lo que ya devolvió, prueba otra cosa o, si no puedes avanzar, entrega tu reporte diciendo qué falta.",
+                tool_name, limit
             ));
         }
         if self.recent.len() == WINDOW {
             self.recent.pop_front();
         }
-        self.recent.push_back(sig);
+        self.recent.push_back(Call { sig, result: None, applied_edit: false });
         Ok(())
+    }
+
+    /// Anota qué devolvió la última llamada con estos argumentos.
+    pub fn note_result(&mut self, tool_name: &str, arguments: &str, text: &str, ok: bool) {
+        let sig = signature(tool_name, arguments);
+        let hash = result_hash(text);
+        if let Some(c) = self.recent.iter_mut().rev().find(|c| c.sig == sig) {
+            c.result = Some(hash);
+            c.applied_edit = ok && crate::tools::is_edit_tool(tool_name);
+        }
+        if self.seen.insert((sig, hash)) {
+            self.stale = 0;
+        } else {
+            self.stale += 1;
+        }
+    }
+
+    /// Hubo un avance que no pasa por `note_result` (un subagente terminó su encargo).
+    pub fn note_progress(&mut self) {
+        self.stale = 0;
+    }
+
+    /// El agente sigue insistiendo sin obtener nada nuevo: seguir no va a cambiar el resultado.
+    pub fn is_stuck(&self) -> bool {
+        self.stale >= STUCK_AT
     }
 
     /// El estado del workspace cambió: las lecturas previas ya no son redundantes.
     pub fn note_mutation(&mut self) {
-        self.recent.clear();
+        self.recent.retain(|c| c.applied_edit);
     }
 
     /// Un comando de shell pudo cambiar archivos, pero repetir el mismo comando sigue siendo un bucle.
     pub fn note_shell(&mut self) {
-        self.recent.retain(|s| s.starts_with("shell_exec::"));
+        self.recent.retain(|c| c.applied_edit || c.sig.starts_with("shell_exec::"));
+    }
+
+    /// El historial se resumió: volver a leer lo que ya no está en el contexto es necesario.
+    pub fn note_compaction(&mut self) {
+        self.note_shell();
     }
 }
 
@@ -334,6 +386,56 @@ mod tests {
         assert!(g.check_call("search_code", a).is_ok());
         assert!(g.check_call("read_file", b).is_ok());
         assert!(g.check_call("search_code", a).is_err());
+    }
+
+    #[test]
+    fn only_a_repeated_result_is_a_loop() {
+        let c = r#"{"command":"cargo test"}"#;
+        // Cada intento da algo distinto: no hay bucle aunque la llamada sea idéntica
+        let mut g = LoopGuard::new(2);
+        for i in 0..6 {
+            assert!(g.check_call("shell_exec", c).is_ok(), "intento {}", i);
+            g.note_result("shell_exec", c, &format!("{} tests fallan", 6 - i), true);
+        }
+        // Solo cambia lo que tardó: es el mismo resultado
+        let mut g = LoopGuard::new(2);
+        for t in ["0.31s", "0.42s"] {
+            assert!(g.check_call("shell_exec", c).is_ok());
+            g.note_result("shell_exec", c, &format!("FAILED; finished in {}", t), false);
+        }
+        assert!(g.check_call("shell_exec", c).is_err());
+    }
+
+    #[test]
+    fn rewriting_the_same_content_is_a_loop_and_ends_up_stuck() {
+        let (w, r) = (r#"{"path":"a","content":"x"}"#, r#"{"path":"a"}"#);
+        let mut g = LoopGuard::new(2);
+        let mut rounds = 0;
+        while !g.is_stuck() {
+            rounds += 1;
+            assert!(rounds < 12, "el bucle no se detecta");
+            if g.check_call("write_file", w).is_ok() {
+                g.note_result("write_file", w, "escrito", true);
+                g.note_mutation();
+            }
+            if g.check_call("read_file", r).is_ok() {
+                g.note_result("read_file", r, "x", true);
+            }
+        }
+        // Una novedad basta para seguir
+        g.note_result("read_file", r#"{"path":"b"}"#, "otra cosa", true);
+        assert!(!g.is_stuck());
+    }
+
+    #[test]
+    fn a_long_task_that_keeps_learning_is_never_stopped() {
+        let mut g = LoopGuard::new(2);
+        for i in 0..300 {
+            let a = format!(r#"{{"path":"f{}"}}"#, i);
+            assert!(g.check_call("read_file", &a).is_ok());
+            g.note_result("read_file", &a, "mismo texto en todos", true);
+            assert!(!g.is_stuck());
+        }
     }
 
     #[test]

@@ -813,3 +813,51 @@ async fn a_cut_rewrite_never_replaces_a_complete_file() {
     assert_eq!(std::fs::read_to_string(ws.join("a.md")).unwrap(), "original completo\n");
     let _ = std::fs::remove_dir_all(&ws);
 }
+
+#[tokio::test]
+async fn a_subagent_that_keeps_advancing_is_not_cut_by_its_step_budget() {
+    let ws = tmp_ws("pasos");
+    let mut script: Vec<Reply> = Vec::new();
+    // `EXPLORER` declara 4 pasos y el encargo necesita 9
+    for i in 0..9 {
+        std::fs::write(ws.join(format!("f{}.txt", i)), format!("dato {}\n", i)).unwrap();
+        script.push(sse_tool_call("read_file", json!({ "path": format!("f{}.txt", i) })));
+    }
+    script.push(sse_text("Leídos los nueve"));
+    let (url, mock) = start_mock(script).await;
+    let cfg = config(&url, EXPLORER);
+    let client = LlamaClient::new(cfg.server.clone()).unwrap();
+    let rep = run_disposable_subagent(&client, &cfg, &ws, "explorer", "resume los archivos", None).await.unwrap();
+    assert_eq!((rep.status.as_str(), rep.iterations_used), ("COMPLETED", 10));
+    assert!(!mock.requests.lock().unwrap().last().unwrap().to_string().contains("CORRECTIVO"));
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[tokio::test]
+async fn a_proven_loop_closes_with_a_report_and_slow_progress_does_not() {
+    let ws = tmp_ws("bucle");
+    std::fs::write(ws.join("a.txt"), "hola\n").unwrap();
+    for i in 0..14 {
+        std::fs::write(ws.join(format!("n{}.txt", i)), format!("{}\n", i)).unwrap();
+    }
+    // Catorce turnos leyendo cosas distintas: antes se pausaba a los diez
+    let mut script: Vec<Reply> = (0..14).map(|i| sse_tool_call("read_file", json!({ "path": format!("n{}.txt", i) }))).collect();
+    script.push(sse_text("Informe completo"));
+    let (url, mock) = start_mock(script).await;
+    let mut cfg = config(&url, EXPLORER);
+    cfg.agents.get_mut("ti_manager").unwrap().max_iterations = 0;
+    let client = LlamaClient::new(cfg.server.clone()).unwrap();
+    let sum = run_orchestrator(&client, &cfg, &ws, "resume todo").await.unwrap();
+    assert!(sum.completed && sum.final_response.contains("Informe completo"), "{}", sum.final_response);
+    assert!(!mock.requests.lock().unwrap().last().unwrap().to_string().contains("ANTI-DIVAGACIÓN"));
+
+    // La misma lectura sin fin sí se corta, y el usuario recibe un informe
+    let mut script: Vec<Reply> = (0..6).map(|_| sse_tool_call("read_file", json!({ "path": "a.txt" }))).collect();
+    script.push(sse_text("Solo pude leer a.txt"));
+    let (url, _mock) = start_mock(script).await;
+    cfg.server.base_url = url;
+    let client = LlamaClient::new(cfg.server.clone()).unwrap();
+    let sum = run_orchestrator(&client, &cfg, &ws, "resume todo").await.unwrap();
+    assert!(!sum.completed && sum.final_response.contains("Solo pude leer") && sum.final_response.contains("repetía"), "{}", sum.final_response);
+    let _ = std::fs::remove_dir_all(&ws);
+}

@@ -195,10 +195,21 @@ pub struct ContextBudgetConfig {
     /// Traza JSONL de eventos en `.harness/traces/`.
     #[serde(default = "d_true")]
     pub trace: bool,
-    /// Minutos para cada petición (0 = sin límite). Al acercarse, los agentes dejan de abrir trabajo
+    /// Minutos para cada petición (0 = sin límite; sin valor: sin límite en el chat y 120 cuando nadie
+    /// mira). Al acercarse, los agentes dejan de abrir trabajo
     /// nuevo y el manager entrega un informe con lo hecho y lo pendiente. CLI: `oai run --max-minutes`.
     #[serde(default)]
-    pub max_minutes: u64,
+    pub max_minutes: Option<u64>,
+}
+
+/// Sin un humano que pueda detenerla, una petición necesita un final. Holgado: en CPU todo tarda.
+const UNATTENDED_MINUTES: u64 = 120;
+
+impl ContextBudgetConfig {
+    /// Minutos que aplican a una petición; `0` = sin límite.
+    pub fn minutes(&self, attended: bool) -> u64 {
+        self.max_minutes.unwrap_or(if attended { 0 } else { UNATTENDED_MINUTES })
+    }
 }
 
 impl Default for ContextBudgetConfig {
@@ -212,7 +223,7 @@ impl Default for ContextBudgetConfig {
             shell_timeout_seconds: d_shell_timeout(),
             auto_git_checkpoint: true,
             trace: true,
-            max_minutes: 0,
+            max_minutes: None,
         }
     }
 }

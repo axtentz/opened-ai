@@ -23,7 +23,7 @@ pub struct SubagentReport {
     pub subagent_name: String,
     pub role: String,
     pub model_used: String,
-    /// `COMPLETED_VERIFIED` · `COMPLETED` · `COMPLETED_NO_EDITS` · `INCOMPLETE` · `VERIFY_FAILED` · `MAX_ITERATIONS_REACHED` · `TIME_LIMIT`
+    /// `COMPLETED_VERIFIED` · `COMPLETED` · `COMPLETED_NO_EDITS` · `INCOMPLETE` · `VERIFY_FAILED` · `MAX_ITERATIONS_REACHED` · `TIME_LIMIT` · `LOOP_DETECTED`
     pub status: String,
     pub iterations_used: usize,
     pub ephemeral_tokens_discarded: usize,
@@ -36,9 +36,14 @@ pub struct SubagentReport {
 }
 
 impl SubagentReport {
-    /// ¿Cuenta como avance real para el control anti-divagación del TI Manager?
+    /// ¿Terminó el encargo?
     pub fn is_progress(&self) -> bool {
         matches!(self.status.as_str(), "COMPLETED" | "COMPLETED_VERIFIED")
+    }
+
+    /// No pudo con el encargo. Leer o probar sin editar no es un fallo.
+    pub fn is_failure(&self) -> bool {
+        !self.is_progress() && self.status != "COMPLETED_NO_EDITS"
     }
 
     /// Bloque compacto para inyectar en el contexto del TI Manager.
@@ -92,6 +97,9 @@ pub(crate) async fn run_verify(workspace: &Path, config: &HarnessConfig, cmd: &s
 
 const MAX_VERIFY_ATTEMPTS: usize = 2;
 const MAX_LENGTH_CONTINUATIONS: usize = 1;
+/// `max_iterations` es lo que suele bastar, no una meta: quien sigue avanzando dispone de este múltiplo.
+/// Los bucles y el tiempo se controlan aparte.
+const STEP_ROOM: usize = 4;
 
 /// Qué decirle a un modelo cuya respuesta se cortó: si solo llegó a razonar, no hay nada que continuar.
 pub(crate) fn cut_answer_note(content: &str) -> &'static str {
@@ -113,7 +121,7 @@ pub async fn run_disposable_subagent(
     task_brief: &str,
     context_hints: Option<&str>,
 ) -> Result<SubagentReport> {
-    let sources = SourceGate::from_request(workspace, task_brief).with_minutes(config.context_budget.max_minutes);
+    let sources = SourceGate::from_request(workspace, task_brief).with_minutes(config.context_budget.minutes(tui_hud::is_attended()));
     run_subagent_with_sources(client, config, workspace, agent_name, task_brief, context_hints, &sources).await
 }
 
@@ -147,7 +155,7 @@ pub async fn run_subagent_with_sources(
         &format!("@{} ({})", agent_name, agent_cfg.model),
         task_brief.chars().take(64).collect::<String>().as_str(),
     );
-    tui_hud::set_activity(format!("🤖 @{} (0/{}) • {}", agent_name, agent_cfg.max_iterations, agent_cfg.model));
+    tui_hud::set_activity(format!("🤖 @{} • {}", agent_name, agent_cfg.model));
 
     let has_tool = |t: &str| agent_cfg.allowed_tools.iter().any(|x| x == t);
     let edits = has_tool("apply_diff") || has_tool("write_file");
@@ -199,11 +207,11 @@ pub async fn run_subagent_with_sources(
     let mut runner = AgentRunner::new(client, config, workspace, agent_name, allowed.clone(), 1);
     runner.mcp = mcp;
     runner.sources = Some(sources);
-    // A un modelo capaz no se le corta el trabajo a medias: más respuesta, más pasos y menos frenos
+    // A un modelo capaz no se le corta el trabajo a medias: más respuesta y menos frenos
     let context = runner.effective_context(&agent_cfg.model).await;
     runner.direct = autonomy::is_direct(client, config, &agent_cfg.model, context).await;
     let direct = runner.direct;
-    let max_steps = if direct { agent_cfg.max_iterations * 2 } else { agent_cfg.max_iterations };
+    let max_steps = agent_cfg.max_iterations.saturating_mul(STEP_ROOM);
     let params = LlmParams {
         model: &agent_cfg.model,
         tools: Some(tool_schemas),
@@ -229,7 +237,6 @@ pub async fn run_subagent_with_sources(
     let mut status = String::new();
     let mut steps_used = 0usize;
     let mut edits_made = 0usize;
-    let mut steps_without_edit = 0usize;
     let mut verify_attempts = 0usize;
     let mut continuations = 0usize;
     let mut malformed_retries = 0usize;
@@ -239,13 +246,13 @@ pub async fn run_subagent_with_sources(
     let mut last_content = String::new();
 
     for step in 1..=max_steps {
-        if sources.time_is_up() {
+        if sources.time_is_up() || runner.loop_guard.is_stuck() {
             break;
         }
         steps_used = step;
         tui_hud::set_activity(format!(
-            "🤖 @{} (Paso {}/{}) • {}",
-            agent_name, step, max_steps, agent_cfg.model
+            "🤖 @{} (Paso {}) • {}",
+            agent_name, step, agent_cfg.model
         ));
         let resp = runner.call_llm(&mut messages, &params).await?;
         total_tokens = resp.prompt_tokens + resp.completion_tokens;
@@ -340,8 +347,7 @@ pub async fn run_subagent_with_sources(
         malformed_retries = 0;
         messages.push(ChatMessage::assistant_turn(&resp, Some(sanitize_tool_calls_for_storage(&tool_calls))));
 
-        let step_label = format!("paso {}/{}", step, max_steps);
-        let mut made_edit_this_step = false;
+        let step_label = format!("paso {}", step);
         let mut pending_api_nudge: Option<(&'static EcosystemApiRule, usize)> = None;
         for tc in &tool_calls {
             let name = tc.function.name.as_str();
@@ -379,7 +385,6 @@ pub async fn run_subagent_with_sources(
                         }
                     }
                     if is_edit_tool(name) && out.ok {
-                        made_edit_this_step = true;
                         edits_made += 1;
                     }
                     out.text
@@ -396,21 +401,6 @@ pub async fn run_subagent_with_sources(
             )));
         }
 
-        if edits_expected && !direct {
-            if made_edit_this_step {
-                steps_without_edit = 0;
-            } else {
-                steps_without_edit += 1;
-                if should_nudge_edit_stall(true, steps_without_edit, step, max_steps) {
-                    tui_hud::push_notice(1, true, &format!("⚠️ @{} lleva {} pasos sin editar.", agent_name, steps_without_edit));
-                    messages.push(ChatMessage::user(format!(
-                        "[CORRECTIVO INTERNO]: Llevas {} pasos consecutivos inspeccionando o ejecutando sin modificar archivos (paso {}/{}). Deja de explorar y aplica ya tu primer `apply_diff` o `write_file` concreto sobre el archivo objetivo usando rutas relativas al workspace.",
-                        steps_without_edit, step, max_steps
-                    )));
-                }
-            }
-        }
-
         // Compactación por umbral del agente (además del presupuesto duro del runtime)
         if direct {
             if let Some(what) = runner.relieve_direct(&mut messages, &params, resp.prompt_tokens + resp.completion_tokens).await {
@@ -425,6 +415,7 @@ pub async fn run_subagent_with_sources(
             if resp.prompt_tokens >= threshold && messages.len() >= 6 {
                 let before_len = messages.len();
                 compact_history_keeping(&mut messages, threshold / 4);
+                runner.loop_guard.note_compaction();
                 tui_hud::push_notice(
                     1,
                     false,
@@ -435,16 +426,22 @@ pub async fn run_subagent_with_sources(
     }
 
     if status.is_empty() {
-        let by_time = sources.time_is_up();
-        status = if by_time { "TIME_LIMIT" } else { "MAX_ITERATIONS_REACHED" }.into();
+        let why;
+        (status, why) = if sources.time_is_up() {
+            ("TIME_LIMIT".to_string(), "se agotó el tiempo".to_string())
+        } else if runner.loop_guard.is_stuck() {
+            ("LOOP_DETECTED".to_string(), "repites acciones que ya dieron el mismo resultado".to_string())
+        } else {
+            ("MAX_ITERATIONS_REACHED".to_string(), format!("llegaste a {} pasos", max_steps))
+        };
         tui_hud::set_activity(format!("🤖 @{} (síntesis de cierre)", agent_name));
         messages.push(ChatMessage::user(format!(
-            "[CIERRE POR LÍMITE DE {}]: Se agotaron tus pasos de herramientas. NO invoques más herramientas ni bloques <tool_call>. \
+            "[CIERRE: {}]. NO invoques más herramientas ni bloques <tool_call>. \
              Redacta AHORA un resumen ejecutivo conciso (<250 palabras) para el TI Manager con:\n\
              1. Qué cambios, archivos o verificaciones concretas lograste completar.\n\
              2. Qué errores exactos (`archivo:línea` y causa) o subtareas quedaron pendientes.\n\
              3. Cuál debe ser el siguiente paso puntual recomendado.",
-            if by_time { "TIEMPO".to_string() } else { format!("{} ITERACIONES", max_steps) }
+            why
         )));
         let synth = runner
             .call_llm(
@@ -455,11 +452,11 @@ pub async fn run_subagent_with_sources(
         if let Ok(r) = synth {
             total_tokens = r.prompt_tokens + r.completion_tokens;
             if !r.content.trim().is_empty() {
-                final_deliverable = format!("[SÍNTESIS POST-LÍMITE ({} pasos)]:\n{}", max_steps, r.content.trim());
+                final_deliverable = format!("[SÍNTESIS DE CIERRE: {} ({} pasos)]:\n{}", why, steps_used, r.content.trim());
             }
         }
         if final_deliverable.trim().is_empty() {
-            final_deliverable = build_fallback_progress_digest(&messages, max_steps, &last_content);
+            final_deliverable = build_fallback_progress_digest(&messages, steps_used, &last_content);
         }
     }
 
@@ -584,7 +581,7 @@ fn build_fallback_progress_digest(
         lines.drain(..drop_n);
     }
     let mut out = format!(
-        "El subagente alcanzó el límite de {} iteraciones sin síntesis LLM.\nÚltimas acciones y resultados:\n{}",
+        "El subagente se detuvo tras {} pasos sin entregar un resumen.\nÚltimas acciones y resultados:\n{}",
         max_iters,
         lines.join("\n")
     );
@@ -938,19 +935,6 @@ fn tool_verified_api_source(tool_name: &str, args: &str, rule: &EcosystemApiRule
     rule.verify_markers.iter().any(|m| lower.contains(m))
 }
 
-/// Determina si un subagente con permisos de escritura lleva demasiados pasos sin editar archivos.
-fn should_nudge_edit_stall(
-    writes_files: bool,
-    steps_without_edit: usize,
-    step: usize,
-    max_iterations: usize,
-) -> bool {
-    writes_files
-        && steps_without_edit >= 8
-        && steps_without_edit % 8 == 0
-        && step < max_iterations
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1129,19 +1113,9 @@ mod tests {
         ];
 
         let digest = build_fallback_progress_digest(&msgs, 18, "");
-        assert!(digest.contains("18 iteraciones"));
+        assert!(digest.contains("18 pasos"));
         assert!(digest.contains("shell_exec"));
         assert!(digest.contains("E0277"));
-    }
-
-    #[test]
-    fn edit_stall_nudge_triggers_every_eight_steps_for_writers() {
-        assert!(!should_nudge_edit_stall(false, 8, 8, 18));
-        assert!(!should_nudge_edit_stall(true, 7, 7, 18));
-        assert!(should_nudge_edit_stall(true, 8, 8, 18));
-        assert!(!should_nudge_edit_stall(true, 9, 9, 18));
-        assert!(should_nudge_edit_stall(true, 16, 16, 18));
-        assert!(!should_nudge_edit_stall(true, 18, 18, 18));
     }
 
     #[test]

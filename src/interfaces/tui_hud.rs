@@ -558,6 +558,11 @@ pub fn cancel_clarification() {
     });
 }
 
+/// ¿Hay una persona delante que pueda responder o detener el trabajo?
+pub fn is_attended() -> bool {
+    INTERACTIVE_CLARIFY_ALLOWED.load(Ordering::SeqCst)
+}
+
 pub async fn request_clarification(question: &str, options: &[String]) -> String {
     if !INTERACTIVE_CLARIFY_ALLOWED.load(Ordering::SeqCst) {
         return "[MODO NO INTERACTIVO]: No hay consola interactiva disponible para preguntar al usuario. Elige la opción técnica más razonable y segura, documéntala en tu respuesta y continúa.".to_string();

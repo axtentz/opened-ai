@@ -84,7 +84,7 @@ enum Commands {
     Run {
         /// Instrucción u objetivo para el TI Manager
         goal: String,
-        /// Tiempo máximo: al acercarse, cierra con un informe de lo hecho y lo pendiente (0 = sin límite)
+        /// Tiempo máximo: al acercarse, cierra con un informe de lo hecho y lo pendiente (0 = sin límite; por defecto 120)
         #[arg(long)]
         max_minutes: Option<u64>,
     },
@@ -340,9 +340,7 @@ async fn main() -> Result<()> {
         }
         Commands::Run { goal, max_minutes } => {
             let mut config = config.clone();
-            if let Some(m) = max_minutes {
-                config.context_budget.max_minutes = m;
-            }
+            config.context_budget.max_minutes = max_minutes.or(config.context_budget.max_minutes);
             let client = LlamaClient::new(config.server.clone())?;
             let summary = run_orchestrator(&client, &config, &workspace, &goal).await?;
             println!("\n{}", summary.final_response);

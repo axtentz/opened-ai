@@ -19,10 +19,8 @@ use std::time::Instant;
 const MANAGER_SLOT_FILE: &str = "ti_manager_slot0.bin";
 const SESSION_STATE_FILE: &str = ".harness/manager_session.json";
 const SESSION_VERSION: u32 = 2;
-const STAGNATION_WARN_TURNS: usize = 5;
-const STAGNATION_HARD_STOP: usize = 10;
 const MAX_LENGTH_CONTINUATIONS: usize = 2;
-/// Encargos sin cambios, con el trabajo ya escrito, tras los que se pide contrastar con la petición y cerrar.
+/// Encargos seguidos sin cambios, con el trabajo ya escrito, tras los que se pide contrastar con la petición y cerrar.
 const REVIEWS_BEFORE_CLOSING: usize = 3;
 
 /// Veces que se devuelve el trabajo por fallos comprobados antes de entregarlo con el aviso.
@@ -65,7 +63,7 @@ pub struct OrchestratorSummary {
     pub manager_prompt_tokens: usize,
     pub total_ephemeral_tokens_saved: usize,
     pub subagents_invoked: usize,
-    /// `false` si se detuvo por divagación o por límite de iteraciones.
+    /// `false` si se detuvo por un bucle demostrado, por tiempo o por límite de iteraciones.
     pub completed: bool,
 }
 
@@ -214,6 +212,40 @@ fn direct_tools(config: &HarnessConfig, own: &[String]) -> Vec<String> {
         }
     }
     with_companions(out)
+}
+
+/// Motivo por el que el programa pide el informe final sin esperar a que el modelo termine.
+#[derive(Clone, Copy)]
+enum Stop {
+    Time,
+    Loop,
+}
+
+impl Stop {
+    fn tag(self) -> &'static str {
+        match self {
+            Stop::Time => "[TIEMPO AGOTADO]",
+            Stop::Loop => "[BUCLE DEMOSTRADO] repites acciones que ya dieron el mismo resultado",
+        }
+    }
+    fn notice(self) -> &'static str {
+        match self {
+            Stop::Time => "⏱️ Tiempo casi agotado: el TI Manager cierra con un informe.",
+            Stop::Loop => "🔁 El TI Manager repite acciones sin obtener nada nuevo: cierra con un informe.",
+        }
+    }
+    fn label(self) -> &'static str {
+        match self {
+            Stop::Time => "Cerrado por tiempo",
+            Stop::Loop => "Cerrado por bucle",
+        }
+    }
+    fn for_user(self, minutes: u64) -> String {
+        match self {
+            Stop::Time => format!("⏱️ Se agotó el tiempo ({} min); puede quedar trabajo pendiente.", minutes),
+            Stop::Loop => "🔁 Me detuve porque repetía acciones con el mismo resultado; puede quedar trabajo pendiente.".to_string(),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -372,7 +404,7 @@ pub async fn run_orchestrator(
 
 /// Bucle principal del TI Manager reutilizando `session.messages`.
 /// Si `max_iterations == 0` no hay límite fijo; lo protegen la compactación, el presupuesto
-/// de contexto del runtime y el control anti-divagación.
+/// de contexto del runtime, la detección de bucles y, sin nadie delante, el límite de tiempo.
 pub async fn run_orchestrator_with_session(
     session: &mut OrchestratorSession,
     client: &LlamaClient,
@@ -388,7 +420,8 @@ pub async fn run_orchestrator_with_session(
     if session.messages.is_empty() {
         *session = OrchestratorSession::new(config, workspace);
     }
-    let sources = SourceGate::from_request(workspace, user_goal).with_minutes(config.context_budget.max_minutes);
+    let minutes = config.context_budget.minutes(tui_hud::is_attended());
+    let sources = SourceGate::from_request(workspace, user_goal).with_minutes(minutes);
     let mut goal_msg = crate::core::agent_spec::manager_user_message(workspace, user_goal);
     for note in [sources.renamed_note(), sources.missing_note()].into_iter().flatten() {
         goal_msg.push_str(&format!("\n\n{}", note));
@@ -416,14 +449,14 @@ pub async fn run_orchestrator_with_session(
     let mut total_ephemeral_tokens_saved = 0usize;
     let mut subagents_invoked = 0usize;
     let mut manager_prompt_tokens = 0usize;
-    let mut turns_since_progress = 0usize;
     let mut consecutive_subagent_stalls = 0usize;
     let mut continuations = 0usize;
     let mut malformed_retries = 0usize;
     let mut partial_answer = String::new();
     let mut work_written = false;
     let mut reviews = 0usize;
-    let mut closing = false;
+    // Por qué se cierra antes de que el modelo dé el trabajo por terminado
+    let mut closing: Option<Stop> = None;
     let mut edits_made = 0usize;
     let mut fix_rounds = 0usize;
     let mut checkpointed = false;
@@ -445,13 +478,22 @@ pub async fn run_orchestrator_with_session(
         if !unlimited && step > mgr_cfg.max_iterations {
             break;
         }
-        if sources.time_is_up() && !closing {
-            closing = true;
-            tui_hud::push_notice(0, true, "⏱️ Tiempo casi agotado: el TI Manager cierra con un informe.");
-            session.messages.push(ChatMessage::user(format!(
-                "[TIEMPO AGOTADO]: no uses más herramientas ni delegues. Entrega AHORA el informe final (<250 palabras): qué quedó hecho y dónde, qué se comprobó de verdad, y qué falta o falla respecto a la petición: «{}»",
-                sources.request_excerpt()
-            )));
+        if closing.is_none() {
+            closing = if sources.time_is_up() {
+                Some(Stop::Time)
+            } else if runner.loop_guard.is_stuck() {
+                Some(Stop::Loop)
+            } else {
+                None
+            };
+            if let Some(why) = closing {
+                tui_hud::push_notice(0, true, why.notice());
+                session.messages.push(ChatMessage::user(format!(
+                    "{}: no uses más herramientas ni delegues. Entrega AHORA el informe final (<250 palabras): qué quedó hecho y dónde, qué se comprobó de verdad, y qué falta o falla respecto a la petición: «{}»",
+                    why.tag(),
+                    sources.request_excerpt()
+                )));
+            }
         }
         let turn_tag = if unlimited { format!("{}", step) } else { format!("{}/{}", step, mgr_cfg.max_iterations) };
         tui_hud::set_activity(format!("👔 Pensando • Turno {}", turn_tag));
@@ -466,7 +508,7 @@ pub async fn run_orchestrator_with_session(
             tui_hud::push_thinking(0, &format!("TI Manager t{}", step), &resp.reasoning);
         }
 
-        let tool_calls = if closing {
+        let tool_calls = if closing.is_some() {
             Vec::new()
         } else {
             extract_tolerant_tool_calls(&resp.content, &resp.tool_calls, &allowed)
@@ -480,7 +522,7 @@ pub async fn run_orchestrator_with_session(
                 session.messages.push(ChatMessage::user(cut_answer_note(&resp.content)));
                 continue;
             }
-            if !closing && malformed_retries < MAX_MALFORMED_TOOL_RETRIES {
+            if closing.is_none() && malformed_retries < MAX_MALFORMED_TOOL_RETRIES {
                 if let Some(hint) = malformed_tool_call_hint(&resp.content, &allowed) {
                     malformed_retries += 1;
                     tui_hud::push_notice(
@@ -495,7 +537,7 @@ pub async fn run_orchestrator_with_session(
             }
             let mut final_text = format!("{}{}", partial_answer, resp.content);
             // El programa comprueba el resultado; el modelo solo vuelve a intervenir si algo falla
-            if !closing {
+            if closing.is_none() {
                 let verify = if direct && edits_made > 0 { agent_verify_command(config, &mgr_cfg.verify_command) } else { None };
                 let found = closing_checks(config, workspace, &sources, verify.as_deref()).await;
                 let fixable = !found.broken.is_empty() || (fix_rounds == 0 && !found.doubtful.is_empty());
@@ -509,14 +551,14 @@ pub async fn run_orchestrator_with_session(
                 }
                 final_text = format!("{}{}", final_text.trim(), found.for_user());
             }
-            if closing {
+            if let Some(why) = closing {
                 if final_text.trim().is_empty() || !resp.tool_calls.is_empty() {
                     final_text.push_str(&format!(
                         "\n{}\nRevisa `.harness/PLAN.md` para ver lo pendiente.",
                         format_plan_progress_bar(workspace).unwrap_or_default()
                     ));
                 }
-                final_text = format!("⏱️ Se agotó el tiempo ({} min); puede quedar trabajo pendiente.\n{}", config.context_budget.max_minutes, final_text.trim());
+                final_text = format!("{}\n{}", why.for_user(minutes), final_text.trim());
             }
             session.messages.push(ChatMessage::assistant_turn(&resp, None));
             session.save(workspace);
@@ -525,10 +567,10 @@ pub async fn run_orchestrator_with_session(
             tui_hud::set_activity("Esperando instrucción");
             tui_hud::push_group_footer(
                 0,
-                if closing { "!" } else { "✅" },
+                if closing.is_some() { "!" } else { "✅" },
                 &format!(
                     "{} · {} turnos · {:.1}s · {:.1} t/s · {} subagentes · +{} tk ahorrados",
-                    if closing { "Cerrado por tiempo" } else { "Completado" },
+                    closing.map_or("Completado", Stop::label),
                     step,
                     t_mgr.elapsed().as_secs_f64(),
                     avg(&speed_samples),
@@ -542,7 +584,7 @@ pub async fn run_orchestrator_with_session(
                 manager_prompt_tokens,
                 total_ephemeral_tokens_saved,
                 subagents_invoked,
-                completed: !closing,
+                completed: closing.is_none(),
             });
         }
 
@@ -550,7 +592,6 @@ pub async fn run_orchestrator_with_session(
         // Guardar ya: si el proceso muere a mitad, `repair_tool_pairs` completa los resultados
         session.save(workspace);
 
-        let mut made_concrete_progress = false;
         let mut pending_escalation: Option<ChatMessage> = None;
         let mut review_due = false;
 
@@ -635,19 +676,20 @@ pub async fn run_orchestrator_with_session(
                         tui_hud::add_saved_kv(report.ephemeral_tokens_discarded, 1);
                         let progress = report.is_progress();
                         if progress {
-                            made_concrete_progress = true;
+                            runner.loop_guard.note_progress();
                         }
                         // Un cambio de archivos invalida lecturas previas del manager; sin cambios,
                         // repetir el mismo encargo es un bucle
                         if report.files_changed {
                             runner.loop_guard.note_mutation();
                             work_written = true;
+                            reviews = 0;
                         } else if work_written {
                             reviews += 1;
                             review_due = reviews % REVIEWS_BEFORE_CLOSING == 0;
                         }
                         let preview: String = report.summary_deliverable.chars().take(260).collect();
-                        (report.to_compact_prompt_block(), !progress, preview, progress)
+                        (report.to_compact_prompt_block(), report.is_failure(), preview, progress)
                     }
                     Err(e) => {
                         let err = format!("[ERROR ejecutando subagente '{}']: {}", target_agent, e);
@@ -700,7 +742,6 @@ pub async fn run_orchestrator_with_session(
                 continue;
             }
 
-            let plan_before = plan_counts(workspace);
             if direct && !checkpointed && config.context_budget.auto_git_checkpoint && (is_edit_tool(tool_name) || matches!(tool_name, "shell_exec" | "bg_start")) {
                 checkpointed = true;
                 create_git_checkpoint(workspace, "pre-ti_manager").await;
@@ -709,22 +750,9 @@ pub async fn run_orchestrator_with_session(
             if out.ok && is_edit_tool(tool_name) {
                 edits_made += 1;
             }
-            // Trabajando por su cuenta, leer o probar también es avanzar (las repeticiones las corta el loop guard)
-            made_concrete_progress |= direct && out.ok;
-            match tool_name {
-                "update_plan" if out.ok => {
-                    let after = plan_counts(workspace);
-                    // Solo cuenta como avance si se marcó un hito nuevo o se creó el plan
-                    if after.0 > plan_before.0 || (plan_before.0 + plan_before.1 == 0 && after.0 + after.1 > 0) {
-                        made_concrete_progress = true;
-                    }
-                    tui_hud::sync_plan(workspace);
-                    events::emit(AgentEvent::Plan { entries: plan_entries(workspace) });
-                }
-                // Sin humano (MCP/ACP/serve) `clarify` recibe una respuesta automática: no es avance.
-                "clarify" if out.ok && !out.text.starts_with("[MODO NO INTERACTIVO") => made_concrete_progress = true,
-                "git_checkpoint" | "git_rollback" if out.ok => made_concrete_progress = true,
-                _ => {}
+            if tool_name == "update_plan" && out.ok {
+                tui_hud::sync_plan(workspace);
+                events::emit(AgentEvent::Plan { entries: plan_entries(workspace) });
             }
             session.messages.push(ChatMessage::tool_result(&tc.id, tool_name, out.text));
         }
@@ -739,46 +767,6 @@ pub async fn run_orchestrator_with_session(
             )));
         }
 
-        if made_concrete_progress {
-            turns_since_progress = 0;
-        } else {
-            turns_since_progress += 1;
-            if turns_since_progress >= STAGNATION_HARD_STOP {
-                let bar_note = format_plan_progress_bar(workspace).unwrap_or_default();
-                session.save(workspace);
-                tui_hud::set_activity("Pausa anti-divagación");
-                tui_hud::push_group_footer(
-                    0,
-                    "!",
-                    &format!("Pausa anti-divagación · {} turnos · {:.1}s", step, t_mgr.elapsed().as_secs_f64()),
-                );
-                let text = format!(
-                    "⏸️ Control anti-divagación activado tras {} turnos sin registrar un nuevo hito concreto.\n{}\nRevisa `.harness/PLAN.md` y envía una instrucción puntual para continuar desde este checkpoint.",
-                    turns_since_progress, bar_note
-                );
-                events::emit(AgentEvent::Final { agent: "ti_manager".into(), text: text.clone() });
-                return Ok(OrchestratorSummary {
-                    final_response: text,
-                    manager_prompt_tokens,
-                    total_ephemeral_tokens_saved,
-                    subagents_invoked,
-                    completed: false,
-                });
-            } else if turns_since_progress % STAGNATION_WARN_TURNS == 0 {
-                tui_hud::push_notice(
-                    0,
-                    true,
-                    &format!(
-                        "[pausa] Checkpoint Anti-Divagación ({} turnos sin avance concreto). Solicitando hito o síntesis...",
-                        turns_since_progress
-                    ),
-                );
-                session.messages.push(ChatMessage::user(format!(
-                    "[CONTROL DE AVANCE / ANTI-DIVAGACIÓN]: Llevas {} turnos consecutivos sin completar un subagente ni actualizar `.harness/PLAN.md`. NO sigas leyendo archivos repetidamente ni divagando: (1) actualiza `.harness/PLAN.md` con checkboxes `- [x]` / `- [ ]`, (2) delega una subtarea pequeña y concreta, o (3) entrega al usuario el reporte final con lo completado y lo pendiente.",
-                    turns_since_progress
-                )));
-            }
-        }
         session.save(workspace);
 
         if direct {
@@ -802,6 +790,7 @@ pub async fn run_orchestrator_with_session(
         if compact_enabled && current >= threshold && session.messages.len() >= 6 {
             let before_len = session.messages.len();
             compact_history_keeping(&mut session.messages, threshold / 4);
+            runner.loop_guard.note_compaction();
             tui_hud::push_notice(
                 0,
                 false,
