@@ -1,5 +1,5 @@
 use crate::config::HarnessConfig;
-use crate::core::assignment::{Assignment, Record, QUESTION};
+use crate::core::assignment::{relative, Assignment, Record, QUESTION};
 use crate::core::autonomy;
 use crate::core::checkpoint::{create_git_checkpoint, files_altered_since, get_git_diff_summary};
 use crate::core::client::{is_user_request, sanitize_tool_calls_for_storage, ChatMessage, LlamaClient};
@@ -200,7 +200,7 @@ pub async fn run_subagent_with_sources(
     if let Some(n) = sources.request_note(task_brief, edits) {
         user_payload.push_str(&format!("\n\n{}", n));
     }
-    if let Some(n) = SourceGate::from_request(workspace, task_brief).missing_note() {
+    if let Some(n) = SourceGate::from_request(workspace, task_brief).without_known(&sources.seen()).missing_note() {
         user_payload.push_str(&format!("\n\n{}", n));
     }
     if !task.files.is_empty() {
@@ -212,10 +212,15 @@ pub async fn run_subagent_with_sources(
         None => task.known_files_block(workspace, &sources.seen(), room),
     };
     user_payload.push_str(&known_block);
-    user_payload.push_str(&format!(
-        "\n\n[AL TERMINAR]: resume en pocas líneas qué hiciste y qué nombre, ruta o formato quedó distinto de lo pedido. Si te falta un dato que no puedes averiguar, acaba con una línea `{} …` y te responderán.",
-        QUESTION
-    ));
+    // Solo pregunta quien construye algo: a quien lee le basta con decir qué no encontró
+    let may_ask = edits || !task.files.is_empty();
+    user_payload.push_str("\n\n[AL TERMINAR]: responde en pocas líneas solo a lo que pide el encargo.");
+    if may_ask {
+        user_payload.push_str(&format!(
+            " Di qué nombre, ruta o formato quedó distinto de lo pedido. Solo si no puedes terminar sin un dato que no está en el proyecto, acaba con una línea `{} …`.",
+            QUESTION
+        ));
+    }
     let mcp = McpSession::open(config, workspace, &agent_cfg.allowed_tools).await;
     if !mcp.problems.is_empty() {
         let what = mcp.problems.join("; ");
@@ -233,7 +238,7 @@ pub async fn run_subagent_with_sources(
             order.push_str(&format!("\n{}", h));
         }
         if !changed.is_empty() {
-            let list: Vec<String> = changed.iter().map(|f| f.strip_prefix(workspace).unwrap_or(f).to_string_lossy().replace('\\', "/")).collect();
+            let list: Vec<String> = changed.iter().map(|f| relative(workspace, f)).collect();
             order.push_str(&format!("\n\n[CAMBIARON MIENTRAS TANTO; vuelve a leerlos antes de tocarlos]: {}", list.join(", ")));
         }
         messages.push(ChatMessage::user(order));
@@ -360,7 +365,7 @@ pub async fn run_subagent_with_sources(
             }
 
             let asks = answer.lines().rev().find(|l| !l.trim().is_empty()).is_some_and(|l| l.trim().trim_start_matches(['*', '`', ' ']).starts_with(QUESTION));
-            if asks && !incomplete {
+            if asks && may_ask && edits_made == 0 && !incomplete {
                 status = "NEEDS_INPUT".into();
                 final_deliverable = answer;
                 break;

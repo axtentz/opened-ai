@@ -29,6 +29,13 @@ pub struct Assignment {
     pub resume: Option<String>,
 }
 
+/// Ruta corta para el modelo, venga o no `file` en su forma canónica (`\\\\?\\C:\\…` en Windows).
+pub fn relative(workspace: &Path, file: &Path) -> String {
+    let root = workspace.canonicalize().unwrap_or_else(|_| workspace.to_path_buf());
+    let full = file.canonicalize().unwrap_or_else(|_| file.to_path_buf());
+    full.strip_prefix(&root).or_else(|_| file.strip_prefix(workspace)).unwrap_or(file).to_string_lossy().replace('\\', "/")
+}
+
 impl Assignment {
     pub fn from_args(args: &Value) -> Self {
         let text = |keys: &[&str]| keys.iter().find_map(|k| args[*k].as_str()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
@@ -49,6 +56,11 @@ impl Assignment {
 
     /// Comprueba con hechos que el encargo se puede cumplir, antes de gastar un turno del modelo.
     pub fn check(&mut self, config: &HarnessConfig, workspace: &Path) -> Result<(), String> {
+        // Un modelo pequeño nombra al subagente anterior en el texto en vez de usar `resume`
+        if self.resume.is_none() {
+            let words: Vec<&str> = self.brief.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))).collect();
+            self.resume = Record::ids(workspace).into_iter().rev().find(|id| words.contains(&id.as_str()));
+        }
         if let Some(id) = &self.resume {
             let Some(r) = Record::load(workspace, id) else {
                 let known = Record::ids(workspace);
@@ -88,7 +100,7 @@ impl Assignment {
         let wanted = format!("{} {} {}", self.brief, self.hints.as_deref().unwrap_or(""), self.files.join(" ")).to_lowercase();
         let (mut body, mut included, mut others, mut room) = (String::new(), Vec::new(), Vec::new(), max_chars);
         for file in seen.iter().filter(|f| f.is_file()) {
-            let rel = file.strip_prefix(workspace).unwrap_or(file).to_string_lossy().replace('\\', "/");
+            let rel = relative(workspace, file);
             let name = file.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
             let text = wanted.contains(&name).then(|| fsutil::read_text(file).ok()).flatten().map(|t| t.content);
             match text.filter(|t| !t.is_empty() && t.len() <= room) {
@@ -222,12 +234,13 @@ mod tests {
         for (n, t) in [("a.py", "def a(): pass"), ("b.py", "def b(): pass"), ("largo.py", &"x = 1\n".repeat(500) as &str)] {
             fs::write(d.join(n), t).unwrap();
         }
-        let seen = vec![d.join("a.py"), d.join("b.py"), d.join("largo.py")];
+        // En forma canónica, como los guarda el programa
+        let seen: Vec<PathBuf> = ["a.py", "b.py", "largo.py"].iter().map(|n| d.join(n).canonicalize().unwrap()).collect();
         let a = Assignment { brief: "une a.py y largo.py en main.py".into(), ..Default::default() };
         let (text, included) = a.known_files_block(&d, &seen, 1000);
         assert!(text.contains("def a()") && !text.contains("def b()") && !text.contains("x = 1"), "{}", text);
-        assert!(text.contains("b.py, largo.py"));
-        assert_eq!(included, vec![d.join("a.py")]);
+        assert!(text.contains("--- a.py (completo)") && text.contains("PETICIÓN]: b.py, largo.py"), "{}", text);
+        assert_eq!(included, seen[..1]);
         let _ = fs::remove_dir_all(&d);
     }
 
@@ -243,6 +256,12 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(15));
         }
         assert_eq!(Record::ids(&d).len(), KEEP);
+        // Nombrarlo en el texto equivale a usar `resume`; uno que no existe es solo texto
+        for (brief, want) in [("Sigue con \"dev-20\" y corrige", Some("dev-20")), ("Corrige lo de dev-2", None), ("dev-201", None)] {
+            let mut a = Assignment { agent: "dev".into(), brief: brief.into(), ..Default::default() };
+            a.check(&cfg(), &d).unwrap();
+            assert_eq!(a.resume.as_deref(), want, "{}", brief);
+        }
         assert!(Record::load(&d, "dev-1").is_none() && Record::load(&d, "dev-23").is_some());
         assert!(!rec().save(&d, "../fuera"));
         let _ = fs::remove_dir_all(&d);

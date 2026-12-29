@@ -184,6 +184,13 @@ impl SourceGate {
         self.ends_at.map(|t| t.saturating_duration_since(Instant::now()).max(Duration::from_secs(60)))
     }
 
+    /// Quita los que otro agente ya abrió: el encargo cita `manual.md` y es `docs/manual.md`.
+    pub fn without_known(mut self, seen: &[PathBuf]) -> Self {
+        let name = |p: &str| p.replace('\\', "/").rsplit('/').next().unwrap_or_default().to_lowercase();
+        self.missing.retain(|(cited, _)| !seen.iter().any(|f| name(&f.to_string_lossy()) == name(cited)));
+        self
+    }
+
     /// Aviso para el agente principal: archivos que la petición da por existentes y no están. Sin esto,
     /// un modelo pequeño lee otro parecido y responde como si fuera el pedido.
     pub fn missing_note(&self) -> Option<String> {
@@ -436,6 +443,9 @@ mod tests {
         let n = note("Lee docs/GUIA.md y dime qué explica").unwrap();
         assert!(n.contains("`docs/GUIA.md`") && n.contains("docs/manual.md"), "{}", n);
         assert!(note("Lee docs/manual.md y resume").is_none());
+        let brief = || SourceGate::from_request(&ws, "revisa lo que dice manual.md");
+        assert!(brief().missing_note().is_some());
+        assert!(brief().without_known(&[ws.join("docs/manual.md")]).missing_note().is_none());
         assert!(note("Según la web de Node.js, revisa el puerto").is_none(), "una tecnología no es un archivo");
         assert!(note("Lee ../../otro/secreto.md").is_none_or(|n| !n.contains("..//")));
         let _ = std::fs::remove_dir_all(&ws);

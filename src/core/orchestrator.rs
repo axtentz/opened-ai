@@ -525,7 +525,7 @@ pub async fn run_orchestrator_with_session(
     let cited = sources.cited_bytes(workspace) as usize * 10 / 32;
     if cited > own.limit {
         goal_msg.push_str(&format!(
-            "\n\n[Nota del harness: los archivos citados suman unos {} tokens, es una tarea larga. No los leas enteros tú: encarga las lecturas y las piezas ({}) y quédate con el plano y las decisiones.]",
+            "\n\n[Nota del harness: los archivos citados suman unos {} tokens. Si buscas un dato, usa `search_code` y lee solo ese tramo. Si de verdad hay que leerlos enteros, es una tarea larga: encarga las lecturas y las piezas ({}) y quédate con el plano y las decisiones.]",
             cited, own.advice
         ));
     }
