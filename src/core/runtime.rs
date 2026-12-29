@@ -304,6 +304,10 @@ impl<'a> AgentRunner<'a> {
             tui_hud::push_notice(self.depth, true, &format!("⚠️ @{} debe leer la fuente citada antes de escribir.", self.agent));
             return ToolOutput { text: msg, ok: false, mutated: false };
         }
+        if let Some(msg) = self.sources.and_then(|s| s.check_unfounded(name, &tc.function.arguments)) {
+            tui_hud::push_notice(self.depth, true, &format!("⚠️ @{} iba a escribir sobre algo que no existe en el proyecto.", self.agent));
+            return ToolOutput { text: msg, ok: false, mutated: false };
+        }
         let file = tool_file(self.workspace, &tc.function.arguments);
         if let Some(msg) = self.blind_overwrite(name, file.as_deref()) {
             tui_hud::push_notice(self.depth, true, &format!("⚠️ @{} iba a sobrescribir un archivo sin leerlo.", self.agent));

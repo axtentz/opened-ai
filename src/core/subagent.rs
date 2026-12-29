@@ -203,6 +203,9 @@ pub async fn run_subagent_with_sources(
     if let Some(n) = SourceGate::from_request(workspace, task_brief).without_known(&sources.seen()).missing_note() {
         user_payload.push_str(&format!("\n\n{}", n));
     }
+    if let Some(n) = sources.absent_note() {
+        user_payload.push_str(&format!("\n\n{}", n));
+    }
     if !task.files.is_empty() {
         user_payload.push_str(&format!("\n\n[DEBES ENTREGAR]: {}", task.files.join(", ")));
     }

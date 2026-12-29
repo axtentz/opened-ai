@@ -565,7 +565,7 @@ pub fn is_attended() -> bool {
 
 pub async fn request_clarification(question: &str, options: &[String]) -> String {
     if !INTERACTIVE_CLARIFY_ALLOWED.load(Ordering::SeqCst) {
-        return "[MODO NO INTERACTIVO]: No hay consola interactiva disponible para preguntar al usuario. Elige la opción técnica más razonable y segura, documéntala en tu respuesta y continúa.".to_string();
+        return "[MODO NO INTERACTIVO]: No hay nadie que pueda responder ahora. Si tu duda es que algo que la petición da por hecho no existe, no lo inventes ni lo construyas: termina y explica qué buscaste y qué falta. Si es un detalle menor, elige lo más seguro, dilo en tu respuesta y continúa.".to_string();
     }
 
     let mut card_body = question.trim().to_string();

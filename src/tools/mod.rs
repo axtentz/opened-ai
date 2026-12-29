@@ -945,6 +945,18 @@ fn walk_files(root: &Path, max_depth: usize) -> impl Iterator<Item = PathBuf> {
         .map(|e| e.into_path())
 }
 
+/// `true` solo si `term` no está en ningún nombre ni contenido de archivo del proyecto. Ante la duda, `false`.
+pub(crate) fn absent_from_project(workspace: &Path, term: &str) -> bool {
+    let lower = term.to_lowercase();
+    let named = ignore::WalkBuilder::new(workspace)
+        .build()
+        .flatten()
+        .filter_map(|e| e.path().strip_prefix(workspace).ok().map(|p| p.to_string_lossy().to_lowercase()))
+        .any(|p| p.contains(&lower));
+    let Ok(re) = regex::RegexBuilder::new(&regex::escape(term)).case_insensitive(true).build() else { return false };
+    !named && search_files(workspace, workspace, &re, "", term).trim() == format!("Sin coincidencias para '{}'", term)
+}
+
 fn search_files(workspace: &Path, root: &Path, re: &Regex, glob: &str, query: &str) -> String {
     const MAX_MATCHES: usize = 50;
     const MAX_FILE_BYTES: u64 = 1_500_000;

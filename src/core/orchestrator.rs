@@ -409,6 +409,7 @@ async fn closing_checks(config: &HarnessConfig, workspace: &Path, sources: &Sour
             (false, out) => f.broken.push(format!("`{}` falla:\n{}", cmd, out)),
         }
     }
+    f.skipped.extend(sources.unfounded_warning());
     let pages = sources.pages();
     if !pages.is_empty() {
         tui_hud::set_activity("🔎 Comprobando las páginas en el navegador".to_string());
@@ -416,7 +417,7 @@ async fn closing_checks(config: &HarnessConfig, workspace: &Path, sources: &Sour
         f.broken.extend(p.broken);
         f.doubtful = p.doubtful;
         f.checked.extend(p.checked);
-        f.skipped = p.skipped;
+        f.skipped.extend(p.skipped);
     }
     f
 }
@@ -533,7 +534,8 @@ pub async fn run_orchestrator_with_session(
     let minutes = config.context_budget.minutes(tui_hud::is_attended());
     let sources = SourceGate::from_request(workspace, user_goal).with_minutes(minutes);
     let mut goal_msg = crate::core::agent_spec::manager_user_message(workspace, user_goal);
-    for note in [sources.renamed_note(), sources.missing_note()].into_iter().flatten() {
+    sources.check_premise(workspace).await;
+    for note in [sources.renamed_note(), sources.missing_note(), sources.absent_note()].into_iter().flatten() {
         goal_msg.push_str(&format!("\n\n{}", note));
     }
     let mut runner = AgentRunner::new(client, config, workspace, "ti_manager", mgr_cfg.allowed_tools.clone(), 0);

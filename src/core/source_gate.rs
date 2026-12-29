@@ -32,6 +32,11 @@ struct State {
     pages: Vec<PathBuf>,
     /// Archivos que algún agente leyó o escribió en esta petición.
     seen: Vec<PathBuf>,
+    /// Lo que la petición da por existente y el programa no encontró en el proyecto.
+    absent: Vec<String>,
+    premise_blocks: usize,
+    /// Archivos escritos sobre algo que no existía.
+    unfounded: Vec<String>,
 }
 
 /// Lo que comparten todos los agentes de una petición: el texto del usuario, sus fuentes y el tiempo.
@@ -57,6 +62,46 @@ fn re_intent() -> &'static Regex {
 fn re_file() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
     R.get_or_init(|| Regex::new(r"(?i)[\w./\\-]*\w\.[a-z][a-z0-9]{0,7}\b|\breadme\b").unwrap())
+}
+
+/// La petición habla de algo que ya debería estar: documentarlo, explicarlo, «añadimos…».
+fn re_asserts() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| {
+        Regex::new(
+            r"(?i)\b(document(a|ar|e|en|ación)?|expl[ií]ca\w*|explain|descr[ií]b\w*|c[oó]mo (se )?(usa|funciona|configura|activa)\w*|how (to use|does|do)|(añadi|agrega|implementa|incorpora|inclui)(mos|ste|eron|ron)|we added|ya (existe|tiene|hay|está))\b",
+        )
+        .unwrap()
+    })
+}
+
+/// Nombres propios de la petición que se pueden buscar: `código`, `--opciones`, identificadores y
+/// palabras con mayúscula que no abren frase.
+fn checkable_terms(text: &str) -> Vec<String> {
+    static R: OnceLock<Regex> = OnceLock::new();
+    let re = R.get_or_init(|| Regex::new(r"`([^`\n]{3,40})`|(--[a-z][a-z0-9-]{2,})|([\p{L}_][\p{L}\p{N}_-]*[\p{L}\p{N}])").unwrap());
+    // Formatos, lenguajes y sistemas: describen cómo se entrega o dónde corre, no una función del proyecto
+    const COMMON: &[&str] = &[
+        "markdown", "html", "css", "json", "yaml", "toml", "readme", "español", "inglés", "english", "spanish", "git", "github", "windows",
+        "linux", "macos", "javascript", "typescript", "python", "rust", "node", "npm", "api", "url", "cli", "sql", "utf-8", "ascii",
+    ];
+    let clean = re_url().replace_all(text, " ");
+    let clean = re_file().replace_all(&clean, " x ");
+    let mut out: Vec<String> = Vec::new();
+    for c in re.captures_iter(&clean) {
+        let explicit = c.get(1).or(c.get(2));
+        let m = explicit.or(c.get(3)).unwrap();
+        let t = m.as_str().trim();
+        let opens = clean[..m.start()].trim_end().chars().last().is_none_or(|p| ".!?¿¡:;«\"-•*".contains(p));
+        let inner_caps = t.chars().skip(1).any(char::is_uppercase);
+        let named = (t.contains('_') || inner_caps || (t.starts_with(char::is_uppercase) && !opens)) && t.chars().count() >= 3;
+        let known = COMMON.contains(&t.to_lowercase().as_str());
+        if (explicit.is_some() || named) && !known && !out.iter().any(|o| o.eq_ignore_ascii_case(t)) {
+            out.push(t.to_string());
+        }
+    }
+    out.truncate(6);
+    out
 }
 
 fn re_url() -> &'static Regex {
@@ -159,6 +204,65 @@ impl SourceGate {
             closes_at: None,
             ends_at: None,
         }
+    }
+
+    /// Busca en el proyecto lo que la petición da por existente. Lo hace el programa: un modelo pequeño
+    /// a menudo no lo busca o, si no lo encuentra, supone que se lo están pidiendo.
+    pub async fn check_premise(&self, workspace: &Path) {
+        if !re_asserts().is_match(&self.request) {
+            return;
+        }
+        let (ws, terms) = (workspace.to_path_buf(), checkable_terms(&self.request));
+        let search = tokio::task::spawn_blocking(move || terms.into_iter().filter(|t| crate::tools::absent_from_project(&ws, t)).collect::<Vec<_>>());
+        // En un proyecto enorme no se retrasa la petición: sin resultado no se afirma nada
+        if let Ok(Ok(absent)) = tokio::time::timeout(Duration::from_secs(5), search).await {
+            self.state.lock().unwrap().absent = absent;
+        }
+    }
+
+    pub fn absent_note(&self) -> Option<String> {
+        let st = self.state.lock().unwrap();
+        (!st.absent.is_empty()).then(|| {
+            format!(
+                "[COMPROBADO POR EL PROGRAMA]: {} no aparece en ningún archivo de este proyecto. Si la petición lo da por existente, está equivocada: responde diciéndolo y no lo documentes ni lo programes. Si te piden crearlo desde cero, o es un nombre ajeno al proyecto, ignora esta nota.",
+                quoted(&st.absent)
+            )
+        })
+    }
+
+    /// Frena una vez el escrito que trata de algo inexistente. Si el modelo insiste se respeta, pero el
+    /// usuario lo sabrá.
+    pub fn check_unfounded(&self, tool: &str, raw_args: &str) -> Option<String> {
+        if !crate::tools::is_edit_tool(tool) {
+            return None;
+        }
+        let args: Value = serde_json::from_str(raw_args).unwrap_or(Value::Null);
+        let path = args["path"].as_str().unwrap_or("").replace('\\', "/");
+        let text = format!("{} {} {}", path, args["content"].as_str().unwrap_or(""), args["replace"].as_str().unwrap_or("")).to_lowercase();
+        let mut st = self.state.lock().unwrap();
+        let about: Vec<String> = st.absent.iter().filter(|t| text.contains(&t.to_lowercase())).cloned().collect();
+        if about.is_empty() {
+            return None;
+        }
+        if st.premise_blocks > 0 {
+            if !st.unfounded.contains(&path) {
+                st.unfounded.push(path);
+            }
+            return None;
+        }
+        st.premise_blocks += 1;
+        Some(format!(
+            "[ERROR PREMISA FALSA]: ibas a escribir sobre {}, que no aparece en ningún archivo del proyecto; no se escribió nada. Si la petición lo daba por existente, termina ya: responde al usuario que no existe y qué hay en su lugar. Solo si te pidieron crearlo desde cero, repite la escritura.",
+            quoted(&about)
+        ))
+    }
+
+    /// Aviso final para el usuario, lo cuente o no el modelo.
+    pub fn unfounded_warning(&self) -> Option<String> {
+        let st = self.state.lock().unwrap();
+        (!st.unfounded.is_empty()).then(|| {
+            format!("{} no existía en el proyecto antes de esta petición: lo escrito en {} puede ser inventado", quoted(&st.absent), st.unfounded.join(", "))
+        })
     }
 
     /// Reserva el último 15 % para la síntesis y el informe final.
@@ -343,6 +447,10 @@ impl SourceGate {
     }
 }
 
+fn quoted(terms: &[String]) -> String {
+    terms.iter().map(|t| format!("«{}»", t)).collect::<Vec<_>>().join(", ")
+}
+
 fn is_renamed(s: &Source) -> bool {
     norm(&s.cited) != s.path.to_lowercase()
 }
@@ -431,6 +539,35 @@ mod tests {
         // Quien no tiene read_file no queda bloqueado
         let g = SourceGate::from_request(&d, "read SPEC.md and write the page");
         assert!(g.check_write("write_file", r#"{"path":"p"}"#, &["write_file".into()], false).is_none());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[tokio::test]
+    async fn what_the_request_takes_for_granted_is_checked_by_the_program() {
+        let d = ws("premisa", &["cli.js"]);
+        std::fs::write(d.join("cli.js"), "export const exportar = 1; // usa Postgres").unwrap();
+        for (text, absent) in [
+            ("En la versión 2.4 añadimos la exportación a Excel. Documenta cómo se usa.", true),
+            ("Explica cómo funciona `cifrarNota` en docs/cifrado.md", true),
+            ("Documenta la opción --simular de la consola", true),
+            // Existe
+            ("Explica cómo se usa exportar con Postgres", false),
+            ("Documenta en Markdown y en Español la consola", false),
+            // Crear algo nuevo no es una premisa falsa
+            ("Crea una tabla para exportar a Excel", false),
+        ] {
+            let g = SourceGate::from_request(&d, text);
+            g.check_premise(&d).await;
+            assert_eq!(g.absent_note().is_some(), absent, "{}: {:?}", text, g.absent_note());
+        }
+        let g = SourceGate::from_request(&d, "Añadimos la exportación a Excel. Documenta cómo se usa");
+        g.check_premise(&d).await;
+        let doc = json!({ "path": "docs/excel.md", "content": "Usa exportar --excel" }).to_string();
+        assert!(g.check_unfounded("write_file", &json!({ "path": "a.md", "content": "hola" }).to_string()).is_none());
+        assert!(g.check_unfounded("write_file", &doc).unwrap().contains("«Excel»") && g.unfounded_warning().is_none());
+        // Insistir se respeta, pero queda dicho
+        assert!(g.check_unfounded("write_file", &doc).is_none());
+        assert!(g.unfounded_warning().unwrap().contains("docs/excel.md"));
         let _ = std::fs::remove_dir_all(&d);
     }
 
