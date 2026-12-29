@@ -7,7 +7,7 @@ use crate::core::orchestrator::{
 };
 use crate::core::runtime::{AgentRunner, LlmParams};
 use crate::core::sandbox::{self, Approval, ApprovalRequest, PermissionMode};
-use crate::core::subagent::{compact_ephemeral_history, run_disposable_subagent};
+use crate::core::subagent::{compact_history_keeping, run_disposable_subagent};
 use crate::interfaces::tui_hud::{self, HudGuard};
 use crate::skills::{discover_skills, format_skills_catalog, match_triggered_skills};
 use crate::tools::{get_tools_schema, runtime_os_shell_hint};
@@ -1339,7 +1339,7 @@ fn maybe_compact_direct_history(
     let soft_limit = tui_hud::current_kv_soft_limit(default_soft);
     if prompt_tokens >= soft_limit && history.len() >= 6 {
         let before = history.len();
-        compact_ephemeral_history(history);
+        compact_history_keeping(history, soft_limit / 4);
         tui_hud::push_notice(
             0,
             false,

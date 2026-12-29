@@ -9,7 +9,7 @@ use crate::core::client::{drop_past_reasoning, parse_valid_tool_args, ChatMessag
 use crate::core::events::{self, AgentEvent};
 use crate::core::loop_guard::{repair_json, LoopGuard};
 use crate::core::source_gate::SourceGate;
-use crate::core::subagent::{compact_ephemeral_history, slim_written_files};
+use crate::core::subagent::{compact_ephemeral_history, compact_history_keeping, slim_written_files};
 use crate::interfaces::tui_hud;
 use crate::tools::mcp_client::McpSession;
 use crate::tools::{execute_tool, is_edit_tool, ToolCtx, ToolOutput};
@@ -170,7 +170,7 @@ impl<'a> AgentRunner<'a> {
             changed |= shrink_tool_outputs(messages, 2, 1200);
         }
         if estimate_tokens(messages) > budget && messages.len() >= 6 {
-            compact_ephemeral_history(messages);
+            compact_history_keeping(messages, budget / 4);
             changed = true;
         }
         if estimate_tokens(messages) > budget {
@@ -195,7 +195,7 @@ impl<'a> AgentRunner<'a> {
         if estimate_tokens(messages) * 10 < limit * 7 {
             return Some("archivos ya escritos retirados del contexto");
         }
-        compact_ephemeral_history(messages);
+        compact_history_keeping(messages, limit / 4);
         Some("historial resumido")
     }
 
@@ -293,6 +293,13 @@ impl<'a> AgentRunner<'a> {
             );
             return ToolOutput { text: err_msg, ok: false, mutated: false };
         }
+        // A partir de aquí todos los controles ven los mismos argumentos que recibirá la herramienta
+        let mut fixed = tc.clone();
+        match crate::tools::args::normalize(name, &tc.function.arguments, &self.mcp.schemas) {
+            Ok(a) => fixed.function.arguments = a,
+            Err(text) => return ToolOutput { text, ok: false, mutated: false },
+        }
+        let tc = &fixed;
         if let Some(msg) = self.sources.and_then(|s| s.check_write(name, &tc.function.arguments, &self.allowed, self.direct)) {
             tui_hud::push_notice(self.depth, true, &format!("⚠️ @{} debe leer la fuente citada antes de escribir.", self.agent));
             return ToolOutput { text: msg, ok: false, mutated: false };

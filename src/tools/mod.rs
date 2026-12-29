@@ -1,3 +1,4 @@
+pub mod args;
 pub mod bg_process;
 pub mod cdp;
 pub mod diagnostics;
@@ -508,7 +509,10 @@ pub async fn execute_tool(ctx: &ToolCtx<'_>, tool_name: &str, raw_args: &str) ->
             ctx.allowed.join(", ")
         ));
     }
-    let args: Value = serde_json::from_str(raw_args).unwrap_or_else(|_| json!({}));
+    let args: Value = match args::normalize(tool_name, raw_args, &[]) {
+        Ok(fixed) => serde_json::from_str(&fixed).unwrap_or_else(|_| json!({})),
+        Err(e) => return ToolOutput::err(e),
+    };
     let max_chars = ctx.config.context_budget.max_shell_output_chars;
 
     match tool_name {
@@ -936,12 +940,15 @@ fn search_files(workspace: &Path, root: &Path, re: &Regex, glob: &str, query: &s
     const MAX_MATCHES: usize = 50;
     const MAX_FILE_BYTES: u64 = 1_500_000;
     let mut matches = Vec::new();
-    for path in walk_files(root, 25) {
+    let mut too_big: Vec<String> = Vec::new();
+    let mut more = false;
+    'files: for path in walk_files(root, 25) {
         let rel = sandbox::display_rel(workspace, &path);
         if !glob.is_empty() && !glob_matches(glob, &rel) {
             continue;
         }
         if fs::metadata(&path).map(|m| m.len() > MAX_FILE_BYTES).unwrap_or(true) {
+            too_big.push(rel);
             continue;
         }
         let Ok(bytes) = fs::read(&path) else { continue };
@@ -951,20 +958,31 @@ fn search_files(workspace: &Path, root: &Path, re: &Regex, glob: &str, query: &s
         let content = String::from_utf8_lossy(&bytes);
         for (idx, line) in content.lines().enumerate() {
             if re.is_match(line) {
-                let t = line.trim();
-                let shown: String = t.chars().take(400).collect();
-                matches.push(format!("{}:{}: {}", rel, idx + 1, shown));
                 if matches.len() >= MAX_MATCHES {
-                    return matches.join("\n");
+                    more = true;
+                    break 'files;
                 }
+                let t = line.trim();
+                let mut shown: String = t.chars().take(400).collect();
+                if shown.len() < t.len() {
+                    shown.push('…');
+                }
+                matches.push(format!("{}:{}: {}", rel, idx + 1, shown));
             }
         }
     }
-    if matches.is_empty() {
-        format!("Sin coincidencias para '{}'", query)
-    } else {
-        matches.join("\n")
+    let mut out = if matches.is_empty() { format!("Sin coincidencias para '{}'", query) } else { matches.join("\n") };
+    if more {
+        out.push_str(&format!(
+            "\n[LISTA INCOMPLETA: solo las primeras {} coincidencias; hay más. Acota con `subdir`, `glob` o un `query` más preciso]",
+            MAX_MATCHES
+        ));
     }
+    if !too_big.is_empty() {
+        let names: Vec<&str> = too_big.iter().take(3).map(String::as_str).collect();
+        out.push_str(&format!("\n[No se buscó en {} archivo(s) de más de 1,5 MB: {}]", too_big.len(), names.join(", ")));
+    }
+    out
 }
 
 /// Devuelve instrucciones breves del entorno OS y shell activo (Windows PowerShell vs Linux sh/bash)
@@ -1215,6 +1233,40 @@ mod tests {
         assert!(!glob_matches("src/*.rs", "src/core/main.rs"));
         assert!(glob_matches("src/**/*.rs", "src/core/main.rs"));
         assert!(glob_matches("relay", "cowork_mobile/relay/Cargo.toml"));
+    }
+
+    #[tokio::test]
+    async fn numbers_and_flags_sent_as_text_are_obeyed() {
+        let ws = tmp("tipos");
+        let cfg = test_config();
+        let allowed = all();
+        let ctx = ToolCtx { workspace: &ws, config: &cfg, agent: "semi_sr_dev", allowed: &allowed };
+        fs::write(ws.join("a.txt"), (1..=150).map(|i| format!("fila {}\n", i)).collect::<String>()).unwrap();
+        let out = execute_tool(&ctx, "read_file", r#"{"path":"a.txt","start_line":"120","end_line":"121"}"#).await.text;
+        assert!(out.contains("fila 120") && out.contains("fila 121") && !out.contains("fila 1\n") && !out.contains("fila 122"), "{}", out);
+        let out = execute_tool(&ctx, "search_code", r#"{"query":"fila 14[89]$","regex":"true"}"#).await.text;
+        assert_eq!(out.lines().count(), 2, "{}", out);
+        let out = execute_tool(&ctx, "read_file", r#"{"path":"a.txt","start_line":"la 120"}"#).await;
+        assert!(!out.ok && out.text.contains("start_line"), "{}", out.text);
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn an_incomplete_search_says_so() {
+        let ws = tmp("busqueda");
+        let cfg = test_config();
+        let allowed = all();
+        let ctx = ToolCtx { workspace: &ws, config: &cfg, agent: "explorer", allowed: &allowed };
+        fs::write(ws.join("justo.txt"), "aguja\n".repeat(50)).unwrap();
+        let out = execute_tool(&ctx, "search_code", r#"{"query":"aguja"}"#).await.text;
+        assert!(out.lines().count() == 50 && !out.contains("INCOMPLETA"), "{}", out);
+        fs::write(ws.join("otro.txt"), "aguja\n").unwrap();
+        let out = execute_tool(&ctx, "search_code", r#"{"query":"aguja"}"#).await.text;
+        assert!(out.lines().count() == 51 && out.contains("LISTA INCOMPLETA"), "{}", out);
+        fs::write(ws.join("enorme.log"), "x".repeat(1_600_000)).unwrap();
+        let out = execute_tool(&ctx, "search_code", r#"{"query":"nada_de_esto"}"#).await.text;
+        assert!(out.contains("Sin coincidencias") && out.contains("enorme.log"), "{}", out);
+        let _ = fs::remove_dir_all(&ws);
     }
 
     #[tokio::test]

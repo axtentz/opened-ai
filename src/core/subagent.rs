@@ -4,7 +4,7 @@ use crate::core::checkpoint::{create_git_checkpoint, files_altered_since, get_gi
 use crate::core::client::{is_user_request, sanitize_tool_calls_for_storage, ChatMessage, LlamaClient};
 use crate::core::events::{self, AgentEvent};
 use crate::core::loop_guard::{extract_tolerant_tool_calls, malformed_tool_call_hint, MAX_MALFORMED_TOOL_RETRIES};
-use crate::core::runtime::{AgentRunner, LlmParams};
+use crate::core::runtime::{AgentRunner, LlmParams, estimate_tokens};
 use crate::core::source_gate::SourceGate;
 use crate::interfaces::tui_hud;
 use crate::skills::match_triggered_skills;
@@ -424,7 +424,7 @@ pub async fn run_subagent_with_sources(
             };
             if resp.prompt_tokens >= threshold && messages.len() >= 6 {
                 let before_len = messages.len();
-                compact_ephemeral_history(&mut messages);
+                compact_history_keeping(&mut messages, threshold / 4);
                 tui_hud::push_notice(
                     1,
                     false,
@@ -671,6 +671,12 @@ pub(crate) fn slim_written_files(messages: &mut [ChatMessage]) -> bool {
 /// - Una bitácora sintetizada y acotada (nunca duplica payloads gigantes de `write_file`)
 /// - El último intercambio completo (sin partir nunca un par `assistant` -> `tool`)
 pub(crate) fn compact_ephemeral_history(messages: &mut Vec<ChatMessage>) {
+    compact_history_keeping(messages, 0);
+}
+
+/// Resume lo antiguo y deja literal lo más reciente que quepa en `tail_tokens` (siempre, al menos, el
+/// último intercambio). Lo que se acaba de leer es lo que se está usando: borrarlo obliga a releerlo.
+pub(crate) fn compact_history_keeping(messages: &mut Vec<ChatMessage>, tail_tokens: usize) {
     if messages.len() <= 5 {
         return;
     }
@@ -683,6 +689,18 @@ pub(crate) fn compact_ephemeral_history(messages: &mut Vec<ChatMessage>) {
     if end_compact_idx <= 2 {
         return;
     }
+    let last = end_compact_idx;
+    for i in (3..last).rev() {
+        if estimate_tokens(&messages[i..]) > tail_tokens {
+            break;
+        }
+        // Una llamada y sus resultados no se separan
+        if messages[i].role != "tool" {
+            end_compact_idx = i;
+        }
+    }
+    // Con ventana amplia, también caben extractos más largos de lo antiguo
+    let (max_lines, max_chars) = if tail_tokens >= 8000 { (8, 600) } else { (3, 220) };
 
     let mut ledger_lines: Vec<String> = Vec::new();
     // Lo que dijo el usuario no se pierde aunque la bitácora se recorte
@@ -719,14 +737,11 @@ pub(crate) fn compact_ephemeral_history(messages: &mut Vec<ChatMessage>) {
             }
             "tool" => {
                 if let Some(text) = &msg.content {
-                    let first_lines: String = text
-                        .lines()
-                        .take(3)
-                        .collect::<Vec<_>>()
-                        .join(" | ")
-                        .chars()
-                        .take(220)
-                        .collect();
+                    let mut first_lines: String =
+                        text.lines().take(max_lines).collect::<Vec<_>>().join(" | ").chars().take(max_chars).collect();
+                    if text.lines().count() > max_lines || text.chars().count() > max_chars {
+                        first_lines.push_str(CUT_MARK);
+                    }
                     ledger_lines.push(format!(
                         "  ↳ Resultado `{}`: {}",
                         msg.name.as_deref().unwrap_or("tool"),
@@ -747,7 +762,7 @@ pub(crate) fn compact_ephemeral_history(messages: &mut Vec<ChatMessage>) {
                         if line.starts_with(REQUEST_LINE) {
                             request_lines.push(line.to_string());
                         } else if line.starts_with("- ") || line.starts_with("  ↳ ") {
-                            ledger_lines.push(line.chars().take(240).collect());
+                            ledger_lines.push(line.chars().take(max_chars + 60).collect());
                         }
                     }
                 }
@@ -769,9 +784,11 @@ pub(crate) fn compact_ephemeral_history(messages: &mut Vec<ChatMessage>) {
     request_lines.append(&mut ledger_lines);
 
     let summary_msg = ChatMessage::user(format!(
-        "[MEMORIA COMPACTADA DE ITERACIONES PREVIAS — NO REPETIR ESTAS CONSULTAS]\n\
+        "[MEMORIA COMPACTADA DE ITERACIONES PREVIAS]\n\
+         Resumen de lo ya hecho; lo que acaba en `{}` es solo el comienzo. No supongas el resto: si lo necesitas, vuelve a leer solo ese fragmento.\n\
          {}\n\
          [Continúa con la tarea usando `apply_diff` para editar archivos existentes sin reescribir ficheros completos]",
+        CUT_MARK.trim(),
         request_lines.join("\n")
     ));
     let current_request = current_request.map(|i| messages[i].clone());
@@ -783,6 +800,9 @@ pub(crate) fn compact_ephemeral_history(messages: &mut Vec<ChatMessage>) {
     messages.extend(tail);
 }
 
+
+/// Marca de un resultado del que solo se conserva el comienzo.
+const CUT_MARK: &str = " […recortado]";
 
 /// Detecta si el `task_brief` ordena explícitamente solo diagnosticar/reportar sin editar archivos.
 fn brief_forbids_edits(brief: &str) -> bool {
@@ -962,6 +982,31 @@ mod tests {
         assert_eq!(all.matches("TERCERA").count(), 1);
         assert!(msgs.iter().any(|m| is_user_request(m) && m.content.as_deref().unwrap().contains(long.trim())));
         assert!(msgs.len() <= 8, "{}", msgs.len());
+    }
+
+    #[test]
+    fn what_was_just_read_survives_compaction_and_cuts_are_marked() {
+        let body = |n: usize| (1..=40).map(|l| format!("{:4} | dato {}-{}\n", l, n, l)).collect::<String>();
+        let mut msgs = vec![ChatMessage::system("s"), ChatMessage::user("u")];
+        for n in 0..12 {
+            let mut call = ChatMessage::assistant("");
+            call.tool_calls = Some(vec![ToolCall {
+                id: n.to_string(),
+                call_type: "function".into(),
+                function: FunctionCall { name: "read_file".into(), arguments: format!(r#"{{"path":"f{}.rs"}}"#, n) },
+            }]);
+            msgs.push(call);
+            msgs.push(ChatMessage::tool_result(n.to_string(), "read_file", body(n)));
+        }
+        let one = estimate_tokens(&msgs[2..4]);
+        let before = estimate_tokens(&msgs);
+        compact_history_keeping(&mut msgs, one * 3 + one / 2);
+        let has = |n: usize| msgs.iter().any(|m| m.content.as_deref() == Some(body(n).as_str()));
+        assert!(has(9) && has(10) && has(11) && !has(8), "solo lo reciente que cabe queda literal");
+        assert_eq!((msgs.len(), msgs[3].role.as_str()), (9, "assistant"));
+        assert!(estimate_tokens(&msgs) < before * 2 / 3);
+        let memory = msgs[2].content.clone().unwrap();
+        assert!(memory.contains("dato 8-1") && memory.contains(CUT_MARK) && !memory.contains("NO REPETIR"), "{}", memory);
     }
 
     #[test]

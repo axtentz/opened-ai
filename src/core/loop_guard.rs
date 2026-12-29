@@ -65,8 +65,10 @@ pub fn extract_tolerant_tool_calls(
         let mut args = Map::new();
         for p in re_xml_param().captures_iter(&cap[2]) {
             let raw = p[2].to_string();
-            let val = serde_json::from_str::<Value>(&raw)
-                .ok()
+            // El texto se respeta tal cual: el contenido de un `package.json` no es un objeto de argumentos
+            let val = (!crate::tools::args::is_text_param(&name, &p[1]))
+                .then_some(&raw)
+                .and_then(|r| serde_json::from_str::<Value>(r).ok())
                 .filter(|v| v.is_number() || v.is_boolean() || v.is_array() || v.is_object())
                 .unwrap_or(Value::String(raw));
             args.insert(p[1].to_string(), val);
@@ -332,6 +334,18 @@ mod tests {
         assert!(g.check_call("search_code", a).is_ok());
         assert!(g.check_call("read_file", b).is_ok());
         assert!(g.check_call("search_code", a).is_err());
+    }
+
+    #[test]
+    fn a_json_file_written_through_xml_stays_as_text() {
+        let body = "{\n  \"name\": \"app\",\n  \"private\": true\n}";
+        let xml = format!(
+            "<function=write_file>\n<parameter=path>\npackage.json\n</parameter>\n<parameter=content>\n{}\n</parameter>\n</function>",
+            body
+        );
+        let calls = extract_tolerant_tool_calls(&xml, &[], &["write_file".to_string()]);
+        let v: Value = serde_json::from_str(&calls[0].function.arguments).unwrap();
+        assert_eq!(v["content"], body);
     }
 
     #[test]

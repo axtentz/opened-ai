@@ -7,7 +7,7 @@ use crate::core::loop_guard::{extract_tolerant_tool_calls, malformed_tool_call_h
 use crate::core::runtime::{estimate_tokens, AgentRunner, LlmParams};
 use crate::core::sandbox;
 use crate::core::source_gate::SourceGate;
-use crate::core::subagent::{agent_verify_command, compact_ephemeral_history, cut_answer_note, run_subagent_with_sources, run_verify};
+use crate::core::subagent::{agent_verify_command, compact_history_keeping, cut_answer_note, run_subagent_with_sources, run_verify};
 use crate::interfaces::tui_hud;
 use crate::tools::{fsutil, get_tools_schema, is_edit_tool, page_check, runtime_os_shell_hint, with_companions};
 use anyhow::{Context, Result};
@@ -801,7 +801,7 @@ pub async fn run_orchestrator_with_session(
         let current = resp.prompt_tokens.max(estimate_tokens(&session.messages));
         if compact_enabled && current >= threshold && session.messages.len() >= 6 {
             let before_len = session.messages.len();
-            compact_ephemeral_history(&mut session.messages);
+            compact_history_keeping(&mut session.messages, threshold / 4);
             tui_hud::push_notice(
                 0,
                 false,
