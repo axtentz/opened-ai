@@ -255,6 +255,21 @@ const BLOCK_WEIGHT: usize = 5;
 const STUCK_AT: usize = 20;
 /// Consultas seguidas sin nada nuevo antes de decírselo al modelo; se repite cada tantas.
 const NUDGE_EVERY: usize = 6;
+/// Búsquedas seguidas sin nada nuevo tras las que no se hacen más: ya se avisó dos veces.
+const SEARCHES_CLOSED_AT: usize = 12;
+
+/// Buscar o listar, también desde la consola. Leer un archivo no cuenta: puede hacer falta para escribir.
+fn is_search(tool: &str, args: &Value) -> bool {
+    static R: OnceLock<Regex> = OnceLock::new();
+    match tool {
+        "search_code" | "find_files" | "list_files" => true,
+        "shell_exec" => {
+            let re = R.get_or_init(|| Regex::new(r"(?i)^\s*(findstr|grep|rg|select-string|sls|dir|ls|gci|get-childitem|find|git\s+grep)\b").unwrap());
+            args["command"].as_str().is_some_and(|c| re.is_match(c))
+        }
+        _ => false,
+    }
+}
 
 /// Herramientas que solo miran: su valor está en las líneas que enseñan, no en cómo se pidieron.
 fn is_lookup(tool: &str) -> bool {
@@ -324,6 +339,8 @@ pub struct LoopGuard {
     searched: Vec<String>,
     reread: Vec<String>,
     nudges: usize,
+    /// Búsquedas sin nada nuevo desde la última novedad.
+    empty: usize,
 }
 
 impl LoopGuard {
@@ -337,11 +354,19 @@ impl LoopGuard {
             searched: Vec::new(),
             reread: Vec::new(),
             nudges: 0,
+            empty: 0,
         }
     }
 
     /// Registra una llamada y devuelve `Err(mensaje_correctivo)` si detecta un bucle.
     pub fn check_call(&mut self, tool_name: &str, arguments: &str) -> Result<(), String> {
+        if self.empty >= SEARCHES_CLOSED_AT && is_search(tool_name, &serde_json::from_str(arguments).unwrap_or_default()) {
+            self.stale += BLOCK_WEIGHT;
+            return Err(format!(
+                "[BÚSQUEDAS CERRADAS]: {} búsquedas seguidas no encontraron nada nuevo; esta no se hizo. Responde o escribe con lo que ya sabes, y di que lo que falta no aparece en el proyecto.",
+                self.empty
+            ));
+        }
         let sig = signature(tool_name, arguments);
         let limit = if tool_name == "bg_logs" { POLL_REPEATS } else { self.max_repeats };
         let results: Vec<Option<u64>> = self.recent.iter().rev().filter(|c| c.sig == sig).map(|c| c.result).take(limit).collect();
@@ -381,6 +406,7 @@ impl LoopGuard {
         }
         self.stale += 1;
         let args: Value = serde_json::from_str(arguments).unwrap_or_default();
+        self.empty += usize::from(is_search(tool_name, &args));
         let (list, key) = if tool_name == "read_file" { (&mut self.reread, "path") } else { (&mut self.searched, "query") };
         let what = [key, "pattern", "command"].iter().find_map(|k| args[*k].as_str()).unwrap_or("");
         let what: String = what.chars().take(50).collect();
@@ -435,7 +461,7 @@ impl LoopGuard {
 
     /// Hubo un avance que no pasa por `note_result` (un subagente terminó su encargo).
     pub fn note_progress(&mut self) {
-        (self.stale, self.nudges) = (0, 0);
+        (self.stale, self.nudges, self.empty) = (0, 0, 0);
         self.searched.clear();
         self.reread.clear();
     }
@@ -565,12 +591,16 @@ mod tests {
         assert!(nudge.contains("«conexión», ") && nudge.contains("«timeout»") && !nudge.contains("Volviste") && !stuck);
         // Encontrar algo nuevo lo pone todo a cero
         assert_eq!(run("search_code", q("net"), "tests/a.js:2: net.connect(1)"), (None, false));
-        let mut n = 0;
-        while !run("search_code", q(&format!("otra {}", n)), "Sin coincidencias para 'x'").1 {
-            n += 1;
-            assert!(n < 30);
+        for n in 0..SEARCHES_CLOSED_AT {
+            assert!(!run("search_code", q(&format!("otra {}", n)), "Sin coincidencias para 'x'").1);
         }
-        assert_eq!(n + 1, STUCK_AT);
+        // Se cierran las búsquedas, no el trabajo: leer, probar y escribir siguen abiertos
+        let dir = r#"{"command":"dir /s"}"#;
+        assert!(g.check_call("search_code", r#"{"query":"mas"}"#).unwrap_err().starts_with("[BÚSQUEDAS CERRADAS]"));
+        assert!(g.check_call("shell_exec", r#"{"command":"npm test"}"#).is_ok() && g.check_call("read_file", r#"{"path":"b"}"#).is_ok());
+        assert!(!g.is_stuck() && g.check_call("shell_exec", dir).is_err() && g.is_stuck());
+        g.note_result("write_file", r#"{"path":"c","content":"x"}"#, "[OK]", true);
+        assert!(!g.is_stuck() && g.check_call("shell_exec", dir).is_ok());
     }
 
     #[test]

@@ -103,7 +103,7 @@ pub fn emit(ev: AgentEvent) {
 pub fn tool_kind(tool: &str) -> &'static str {
     match tool {
         "read_file" | "list_files" | "git_diff" | "bg_logs" | "list_skills" | "load_skill" => "read",
-        "write_file" | "append_file" | "apply_diff" | "update_plan" | "project_memory" => "edit",
+        "write_file" | "append_file" | "apply_diff" | "copy_code" | "update_plan" | "project_memory" => "edit",
         "shell_exec" | "bg_start" | "bg_kill" | "git_checkpoint" | "git_rollback" => "execute",
         "search_code" | "find_files" => "search",
         "web_rag" | "vision_inspect" | "serve_folder" => "fetch",

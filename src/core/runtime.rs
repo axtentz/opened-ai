@@ -300,7 +300,7 @@ impl<'a> AgentRunner<'a> {
             Err(text) => return ToolOutput { text, ok: false, mutated: false },
         }
         let tc = &fixed;
-        if let Some(msg) = self.sources.and_then(|s| s.check_write(name, &tc.function.arguments, &self.allowed, self.direct)) {
+        if let Some(msg) = self.sources.filter(|_| name != "copy_code").and_then(|s| s.check_write(name, &tc.function.arguments, &self.allowed, self.direct)) {
             tui_hud::push_notice(self.depth, true, &format!("⚠️ @{} debe leer la fuente citada antes de escribir.", self.agent));
             return ToolOutput { text: msg, ok: false, mutated: false };
         }
@@ -347,6 +347,16 @@ impl<'a> AgentRunner<'a> {
         };
         if let Some(s) = self.sources.filter(|_| out.ok) {
             s.note_tool(name, &tc.function.arguments);
+        }
+        if let (Some(s), true, "copy_code") = (self.sources, out.ok, name) {
+            // Lo copiado es exacto: cuenta como fuente conocida, no como algo escrito de memoria
+            let args: Value = serde_json::from_str(&tc.function.arguments).unwrap_or_default();
+            for (p, _) in crate::tools::copy_sources(self.workspace, &args).unwrap_or_default() {
+                s.note_tool("read_file", &serde_json::json!({ "path": p }).to_string());
+                if let Ok(f) = self.workspace.join(&p).canonicalize() {
+                    s.note_seen(&f);
+                }
+            }
         }
         if out.ok && (name == "read_file" || is_edit_tool(name)) {
             let file = tool_file(self.workspace, &tc.function.arguments);

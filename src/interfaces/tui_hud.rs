@@ -894,6 +894,13 @@ pub fn format_tool_target(tool_name: &str, raw_args: &str) -> (&'static str, Str
             ("Read", loc)
         }
         "apply_diff" => ("Edit", args["path"].as_str().unwrap_or("?").to_string()),
+        "copy_code" => {
+            let from = match &args["from"] {
+                Value::Array(a) => a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(", "),
+                other => other.as_str().unwrap_or("?").to_string(),
+            };
+            ("Copy", format!("{} ← {}", args["path"].as_str().unwrap_or("?"), truncate_chars(&from, 60)))
+        }
         "write_file" | "append_file" => {
             let path = args["path"].as_str().unwrap_or("?");
             let bytes = args["content"].as_str().map(|s| s.len()).unwrap_or(0);

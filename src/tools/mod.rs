@@ -2,6 +2,7 @@ pub mod args;
 pub mod bg_process;
 pub mod cdp;
 pub mod diagnostics;
+pub mod copy_code;
 pub mod fsutil;
 pub mod mcp_client;
 pub mod page_check;
@@ -30,6 +31,7 @@ pub const ALL_TOOLS: &[&str] = &[
     "read_file",
     "write_file",
     "append_file",
+    "copy_code",
     "apply_diff",
     "search_code",
     "find_files",
@@ -50,15 +52,19 @@ pub const ALL_TOOLS: &[&str] = &[
 ];
 
 pub fn is_edit_tool(name: &str) -> bool {
-    matches!(name, "write_file" | "append_file" | "apply_diff")
+    matches!(name, "write_file" | "append_file" | "apply_diff" | "copy_code")
 }
 
 /// Quien puede crear archivos puede también continuarlos: sin `append_file`, un archivo largo que no
-/// cabe en una respuesta obliga a reescribirlo entero cada vez.
+/// cabe en una respuesta obliga a reescribirlo entero cada vez. Y sin `copy_code`, a volver a generar
+/// código que ya está en el disco.
 pub fn with_companions(mut allowed: Vec<String>) -> Vec<String> {
     if let Some(i) = allowed.iter().position(|t| t == "write_file") {
         if !allowed.iter().any(|t| t == "append_file") {
             allowed.insert(i + 1, "append_file".into());
+        }
+        if !allowed.iter().any(|t| t == "copy_code") {
+            allowed.insert(i + 1, "copy_code".into());
         }
     }
     allowed
@@ -222,6 +228,23 @@ pub fn get_tools_schema(allowed_tools: &[String]) -> Vec<Value> {
                             "content": { "type": "string", "description": "Contenido completo a escribir" }
                         },
                         "required": ["path", "content"]
+                    }
+                }
+            }),
+            "copy_code" => json!({
+                "type": "function",
+                "function": {
+                    "name": "copy_code",
+                    "description": "Copia código que ya existe en otros archivos a `path`, exacto y sin que tengas que reescribirlo ni leerlo entero. Úsala para unir, separar o reutilizar archivos. Si `path` existe, añade al final. Ajusta importaciones y avisa de nombres repetidos. No cambia los originales.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string", "description": "Archivo de destino" },
+                            "from": { "type": "array", "items": { "type": "string" }, "description": "Qué copiar, en orden: \"src/a.js\" (entero), \"src/a.js#Clase,funcion\" (con lo que necesiten), \"src/a.js#L10-40\" (líneas) o \"src/modulos/*.js\"" },
+                            "on_conflict": { "type": "string", "enum": ["ask", "rename"], "description": "Si dos archivos usan el mismo nombre privado para cosas distintas: `ask` (por defecto) no escribe y te lo explica; `rename` da a cada uno un nombre propio" },
+                            "rename": { "type": "array", "items": { "type": "string" }, "description": "Nombres que eliges tú: \"src/a.js#Nombre=NombreNuevo\"" }
+                        },
+                        "required": ["path", "from"]
                     }
                 }
             }),
@@ -638,6 +661,7 @@ pub async fn execute_tool(ctx: &ToolCtx<'_>, tool_name: &str, raw_args: &str) ->
             }
         }
         "apply_diff" => apply_diff_tool(ctx, &args).await,
+        "copy_code" => copy_code_tool(ctx, &args).await,
         "search_code" => {
             let Some(q) = args["query"].as_str().map(|s| s.to_string()) else {
                 return ToolOutput::err("[ERROR]: Falta 'query'");
@@ -1034,6 +1058,130 @@ pub fn compact_log_output(raw: &str, max_chars: usize) -> String {
 }
 
 const MAX_PROJECT_MEMORY_CHARS: usize = 4000;
+
+fn string_list(v: &Value) -> Vec<String> {
+    match v {
+        Value::String(s) => s.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect(),
+        Value::Array(a) => a.iter().filter_map(|x| x.as_str()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Archivos de los que copia una llamada a `copy_code`, en orden. Una carpeta o un patrón dan todos los suyos.
+pub fn copy_sources(workspace: &Path, args: &Value) -> Result<Vec<(String, copy_code::Pick)>, String> {
+    const MAX_SOURCES: usize = 200;
+    let dest = args["path"].as_str().unwrap_or("").replace('\\', "/");
+    let mut out = Vec::new();
+    for raw in string_list(&args["from"]) {
+        let (path, pick) = copy_code::parse_pick(&raw)?;
+        let path = path.replace('\\', "/");
+        let is_dir = workspace.join(&path).is_dir();
+        if !is_dir && !path.contains('*') {
+            out.push((path, pick));
+            continue;
+        }
+        let base = if is_dir { path.trim_end_matches('/') } else { path.rsplit_once('/').map_or("", |p| p.0) };
+        let mut found: Vec<String> = if base.contains('*') { walk_files(workspace, 25) } else { walk_files(&workspace.join(base), if is_dir { 1 } else { 25 }) }
+            .map(|p| sandbox::display_rel(workspace, &p).replace('\\', "/"))
+            .filter(|p| (is_dir || glob_matches(&path, p)) && !p.eq_ignore_ascii_case(dest.trim_start_matches("./")))
+            .collect();
+        found.sort();
+        if found.is_empty() {
+            return Err(format!("[ERROR copy_code]: «{}» no corresponde a ningún archivo; no se escribió nada.", raw));
+        }
+        out.extend(found.into_iter().map(|p| (p, pick.clone())));
+    }
+    if out.is_empty() {
+        return Err("[ERROR copy_code]: falta `from`: una lista de archivos, por ejemplo [\"src/a.js\", \"src/b.js#Clase\"].".into());
+    }
+    if out.len() > MAX_SOURCES {
+        return Err(format!("[ERROR copy_code]: son {} archivos; como mucho {} por llamada. No se escribió nada.", out.len(), MAX_SOURCES));
+    }
+    Ok(out)
+}
+
+async fn copy_code_tool(ctx: &ToolCtx<'_>, args: &Value) -> ToolOutput {
+    let Some(p_str) = args["path"].as_str() else {
+        return ToolOutput::err("[ERROR]: Falta el parámetro 'path'");
+    };
+    let dest = match ctx.resolve(p_str, Access::Write) {
+        Ok(p) => p,
+        Err(e) => return ToolOutput::err(e),
+    };
+    let rel = ctx.rel(&dest);
+    let mut sources = Vec::new();
+    let mut total = 0;
+    for (label, pick) in match copy_sources(ctx.workspace, args) {
+        Ok(s) => s,
+        Err(e) => return ToolOutput::err(e),
+    } {
+        let path = match ctx.resolve(&label, Access::Read) {
+            Ok(p) => p,
+            Err(e) => return ToolOutput::err(e),
+        };
+        if path == dest {
+            return ToolOutput::err(format!("[ERROR copy_code]: {} es a la vez origen y destino; no se escribió nada.", label));
+        }
+        match fsutil::read_text(&path) {
+            Ok(t) => {
+                total += t.content.len();
+                sources.push(copy_code::Source { path, label, content: t.content, pick })
+            }
+            Err(e) => return ToolOutput::err(format!("[ERROR leyendo {}]: {}; no se escribió nada.", label, e)),
+        }
+    }
+    if total > 8_000_000 {
+        return ToolOutput::err("[ERROR copy_code]: los archivos suman más de 8 MB; no se escribió nada. Copia menos por llamada.");
+    }
+    let mut renames = Vec::new();
+    for r in string_list(&args["rename"]) {
+        let parsed = r.split_once('#').and_then(|(f, n)| n.split_once('=').map(|(a, b)| (f.trim().replace('\\', "/"), a.trim().to_string(), b.trim().to_string())));
+        match parsed.filter(|(_, a, b)| !a.is_empty() && !b.is_empty() && b.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$')) {
+            Some(x) => renames.push(x),
+            None => return ToolOutput::err(format!("[ERROR copy_code]: `rename` no entiende «{}»; usa «archivo#Nombre=NombreNuevo». No se escribió nada.", r)),
+        }
+    }
+    let original = match fsutil::read_text(&dest) {
+        Ok(t) => Some(t),
+        Err(e) if dest.exists() => return ToolOutput::err(format!("[ERROR leyendo {}]: {}; no se escribió nada.", rel, e)),
+        Err(_) => None,
+    };
+    let files = sources.len();
+    let merged = copy_code::merge(copy_code::Request {
+        dest: &dest,
+        existing: original.as_ref().map(|t| t.content.as_str()),
+        sources,
+        auto_rename: args["on_conflict"].as_str() == Some("rename"),
+        renames,
+    });
+    let merged = match merged {
+        Ok(m) => m,
+        Err(e) => return ToolOutput::err(e),
+    };
+    if let Err(e) = sandbox::enforce(sandbox::classify_write(), ctx.approval("copy_code", &rel)).await {
+        return ToolOutput::err(e);
+    }
+    let bytes = original.as_ref().map_or_else(|| merged.text.as_bytes().to_vec(), |o| fsutil::encode_like(o, &merged.text));
+    if let Err(e) = fsutil::atomic_write(&dest, &bytes) {
+        return ToolOutput::err(format!("[ERROR escribiendo {}]: {}", dest.display(), e));
+    }
+    let diag = diagnostics::run_post_edit_diagnostics(ctx.workspace, &dest).await;
+    let mut notes: Vec<String> = merged.notes.iter().take(12).cloned().collect();
+    if merged.notes.len() > notes.len() {
+        notes.push(format!("… y {} aviso(s) más del mismo tipo.", merged.notes.len() - notes.len()));
+    }
+    ToolOutput::ok(format!(
+        "[OK] Copiado en {}: {} elemento(s) de {} archivo(s), exactos (el archivo tiene {} líneas). No hace falta que lo reescribas ni lo releas entero.\n{}{}{}",
+        dest.display(),
+        merged.copied,
+        files,
+        merged.text.lines().count(),
+        notes.iter().map(|n| format!("- {}", n)).collect::<Vec<_>>().join("\n"),
+        if notes.is_empty() { "" } else { "\n" },
+        diag
+    ))
+    .mutated()
+}
 
 fn glob_matches(pattern: &str, rel_path: &str) -> bool {
     let pat = pattern.trim().replace('\\', "/");

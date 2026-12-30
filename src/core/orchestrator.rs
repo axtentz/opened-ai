@@ -29,7 +29,8 @@ const MAX_FIX_ROUNDS: usize = 2;
 
 /// Lo que el agente principal usa por su cuenta en modo directo, además de lo suyo.
 const DIRECT_TOOLS: &[&str] = &[
-    "list_files", "find_files", "search_code", "read_file", "write_file", "append_file", "apply_diff", "shell_exec", "bg_start",
+    "list_files", "find_files", "search_code", "read_file", "write_file", "append_file", "copy_code", "apply_diff", "shell_exec",
+    "bg_start",
     "bg_logs", "bg_kill", "serve_folder", "web_rag", "git_diff", "load_skill",
 ];
 
@@ -38,8 +39,9 @@ const DIRECT_PROMPT: &str = "Eres el agente principal de Opened-AI. Resuelve tú
 - Si la petición da por hecho algo que no existe en el proyecto (una función, un comando, un archivo), dilo al usuario: no lo documentes como real ni lo construyas por tu cuenta.
 - Cumple todo lo que pide y nada que no pida. Decide tú el orden: no hacen falta planes ni documentos intermedios.
 - Archivo largo: primera parte con `write_file` y el resto con `append_file`. Cambios puntuales: `apply_diff`.
+- Unir, separar o reutilizar código que ya existe: `copy_code`. No lo reescribas ni pidas a nadie que te devuelva su contenido.
 - Prueba lo que hagas cuando se pueda ejecutar. Al terminar, el programa abre las páginas HTML que hayas escrito y te devuelve los fallos concretos que encuentre: no hace falta que montes esa revisión.
-- Lo corto hazlo tú. Lo largo (leer mucho, un archivo muy extenso, un refactor, unir varios módulos) decídelo tú y encárgalo por piezas con `delegate_subagent`: qué archivos, qué nombres y formatos exactos. También si hace falta otro rol (investigar en la web, navegador real, seguridad). El programa le pasa la petición y los archivos ya leídos que menciones.
+- Lo corto hazlo tú. Lo largo (leer mucho, un archivo muy extenso, un refactor) decídelo tú y encárgalo por piezas con `delegate_subagent`: qué archivos, qué nombres y formatos exactos. También si hace falta otro rol (investigar en la web, navegador real, seguridad). El programa le pasa la petición y los archivos ya leídos que menciones.
 - Si un encargo falla o queda a medias, sigue con el mismo subagente usando `resume`, no con otro nuevo.
 - Si una guía te sirve de verdad para esta tarea, ábrela con `load_skill`; si no, sigue sin ella.
 - Acaba con un resumen breve: qué hiciste y dónde, qué comprobaste y qué quedó sin comprobar.";
@@ -288,7 +290,7 @@ impl OwnWork {
 
     fn message(&self) -> String {
         format!(
-            "[TAREA LARGA]: ya leíste y escribiste unos {} tokens en esta petición. Encarga lo que falte con `delegate_subagent` ({}), una pieza por encargo y nombrando los archivos que necesita: el programa le pasa los que ya leíste. Para un detalle, lee un rango corto de líneas. Si solo queda responder, responde.",
+            "[TAREA LARGA]: ya leíste y escribiste unos {} tokens en esta petición. Encarga lo que falte con `delegate_subagent` ({}), una pieza por encargo y nombrando los archivos que necesita: el programa le pasa los que ya leíste. Si se trata de unir o mover código que ya existe, hazlo tú con `copy_code`: no necesita leerlo. Para un detalle, lee un rango corto de líneas. Si solo queda responder, responde.",
             self.used, self.advice
         )
     }

@@ -982,3 +982,31 @@ async fn a_refused_file_is_not_forgotten() {
     assert!(last_tool(6).contains("c.txt linea") && !last_tool(6).contains("SIN LEER") && !last_tool(7).contains("SIN LEER"));
     let _ = std::fs::remove_dir_all(&ws);
 }
+
+#[tokio::test]
+async fn existing_code_is_joined_without_the_model_reading_or_rewriting_it() {
+    let ws = tmp_ws("copiar");
+    std::fs::create_dir_all(ws.join("mod")).unwrap();
+    for (n, v) in [("uno", 3), ("dos", 7)] {
+        std::fs::write(ws.join(format!("mod/{}.js", n)), format!("const BASE = {};\n\nexport const {} = () => BASE;\n", v, n)).unwrap();
+    }
+    let copy = |extra: serde_json::Value| {
+        let mut a = json!({ "path": "todo.js", "from": ["mod/*.js"] });
+        a.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        sse_tool_call("copy_code", a)
+    };
+    let script = vec![copy(json!({})), copy(json!({ "on_conflict": "rename" })), sse_text("Hecho.")];
+    let (url, mock) = start_mock(script).await;
+    let mut cfg = config(&url, CODER);
+    cfg.autonomy = "direct".into();
+    let client = LlamaClient::new(cfg.server.clone()).unwrap();
+    run_orchestrator(&client, &cfg, &ws, "une mod/uno.js y mod/dos.js en todo.js").await.unwrap();
+    let reqs = mock.requests.lock().unwrap();
+    assert!(tool_names(&reqs[0]).contains(&"copy_code".to_string()));
+    let last_tool = |i: usize| reqs[i]["messages"].as_array().unwrap().iter().rev().find(|m| m["role"] == "tool").unwrap()["content"].as_str().unwrap().to_string();
+    assert!(last_tool(1).starts_with("[CHOQUE DE NOMBRES]") && last_tool(1).contains("`BASE`"), "{}", last_tool(1));
+    assert!(last_tool(2).starts_with("[OK] Copiado"), "{}", last_tool(2));
+    let text = std::fs::read_to_string(ws.join("todo.js")).unwrap();
+    assert_eq!(text, "const BASE_DOS = 7;\n\nexport const dos = () => BASE_DOS;\n\nconst BASE_UNO = 3;\n\nexport const uno = () => BASE_UNO;\n");
+    let _ = std::fs::remove_dir_all(&ws);
+}

@@ -1186,6 +1186,7 @@ const DIRECT_MODEL_TOOLS: &[&str] = &[
     "find_files",
     "read_file",
     "write_file",
+    "copy_code",
     "apply_diff",
     "search_code",
     "shell_exec",
