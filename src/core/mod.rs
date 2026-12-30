@@ -5,6 +5,7 @@ pub mod checkpoint;
 pub mod client;
 pub mod events;
 pub mod loop_guard;
+pub mod text_tools;
 pub mod orchestrator;
 pub mod risk;
 pub mod runtime;

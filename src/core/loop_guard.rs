@@ -206,7 +206,7 @@ pub fn malformed_tool_call_hint(content: &str, allowed: &[String]) -> Option<Str
     ))
 }
 
-fn parse_json_tool_block(raw_json: &str) -> Option<ToolCall> {
+pub(crate) fn parse_json_tool_block(raw_json: &str) -> Option<ToolCall> {
     let val: Value = parse_lenient(raw_json)?;
     let name = val
         .get("name")

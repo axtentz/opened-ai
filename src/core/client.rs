@@ -1,4 +1,5 @@
 use crate::config::ServerConfig;
+use crate::core::text_tools;
 use crate::interfaces::tui_hud;
 use anyhow::{Context, Result};
 use regex::Regex;
@@ -274,6 +275,8 @@ pub struct LlamaClient {
     think_regex: Regex,
     n_ctx_cache: Mutex<HashMap<String, Option<usize>>>,
     reasoning_wire: Mutex<HashMap<String, ReasoningWire>>,
+    /// Modelos cuya plantilla descarta las herramientas: hay que explicárselas como texto.
+    text_tools: Mutex<HashMap<String, bool>>,
 }
 
 impl LlamaClient {
@@ -290,6 +293,7 @@ impl LlamaClient {
             think_regex,
             n_ctx_cache: Mutex::new(HashMap::new()),
             reasoning_wire: Mutex::new(HashMap::new()),
+            text_tools: Mutex::new(HashMap::new()),
         })
     }
 
@@ -365,6 +369,13 @@ impl LlamaClient {
         if req.strip_thinking {
             drop_past_reasoning(&mut clean_messages);
         }
+        let mut tools = req.tools.unwrap_or_default();
+        let as_text = !tools.is_empty() && self.template_drops_tools(req.model).await;
+        let mut text_tools = Vec::new();
+        if as_text {
+            clean_messages = text_tools::as_text(clean_messages, &tools);
+            text_tools = std::mem::take(&mut tools);
+        }
         let clean_messages = merge_consecutive_users(clean_messages);
         let has_reasoning = clean_messages.iter().any(|m| m.reasoning_content.is_some());
         let wire = self.wire_for(req.model);
@@ -385,10 +396,8 @@ impl LlamaClient {
             "stream_options": { "include_usage": true },
             "timings_per_token": true,
         });
-        if let Some(tools) = req.tools {
-            if !tools.is_empty() {
-                payload["tools"] = Value::Array(tools);
-            }
+        if !tools.is_empty() {
+            payload["tools"] = Value::Array(tools);
         }
         if let Some(Value::Object(extra)) = req.extra_body {
             for (k, v) in extra {
@@ -396,7 +405,7 @@ impl LlamaClient {
             }
         }
 
-        match self.chat_with_retries(&url, &payload, req.model).await {
+        let answer = match self.chat_with_retries(&url, &payload, req.model).await {
             // Hay APIs que no admiten razonamiento en el historial: se reintenta sin él y, si era
             // esa la causa, no se vuelve a enviar a ese modelo.
             Err(e) if has_reasoning && wire != ReasoningWire::Rejected && e.downcast_ref::<BadRequest>().is_some() => {
@@ -410,7 +419,27 @@ impl LlamaClient {
                 }
             }
             other => other,
+        };
+        let mut answer = answer?;
+        if as_text && answer.tool_calls.is_empty() {
+            if let Some((before, call)) = text_tools::first_call(&answer.content, &text_tools) {
+                answer.content = before;
+                answer.tool_calls = vec![call];
+                answer.finish_reason = "tool_calls".into();
+            }
         }
+        Ok(answer)
+    }
+
+    /// `true` si el servidor deja ver el prompt y en él no aparecen las herramientas. Ante la duda, `false`.
+    async fn template_drops_tools(&self, model: &str) -> bool {
+        if let Some(v) = self.text_tools.lock().unwrap().get(model) {
+            return *v;
+        }
+        let shown = self.post_root_json("/apply-template", &text_tools::probe_request(model), Duration::from_secs(15)).await;
+        let drops = shown.is_ok_and(|v| v["prompt"].as_str().is_some_and(|p| !p.is_empty() && !p.contains(text_tools::PROBE)));
+        self.text_tools.lock().unwrap().insert(model.to_string(), drops);
+        drops
     }
 
     fn wire_for(&self, model: &str) -> ReasoningWire {
