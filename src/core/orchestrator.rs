@@ -915,6 +915,7 @@ pub async fn run_orchestrator_with_session(
         let current = resp.prompt_tokens.max(estimate_tokens(&session.messages));
         if compact_enabled && current >= threshold && session.messages.len() >= 6 {
             let before_len = session.messages.len();
+            runner.note_reads(&mut session.messages, &params).await;
             compact_history_keeping(&mut session.messages, threshold / 4);
             runner.loop_guard.note_compaction();
             tui_hud::push_notice(

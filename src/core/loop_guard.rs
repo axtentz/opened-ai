@@ -510,6 +510,11 @@ impl LoopGuard {
     pub fn note_compaction(&mut self) {
         self.note_shell();
     }
+
+    /// Hubo resultados que no llegaron a entregarse: volver a pedirlos no es dar vueltas.
+    pub fn forget_results(&mut self) {
+        self.seen.clear();
+    }
 }
 
 #[cfg(test)]

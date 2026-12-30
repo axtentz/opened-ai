@@ -9,7 +9,7 @@ use crate::core::client::{drop_past_reasoning, parse_valid_tool_args, ChatMessag
 use crate::core::events::{self, AgentEvent};
 use crate::core::loop_guard::{repair_json, LoopGuard};
 use crate::core::source_gate::SourceGate;
-use crate::core::subagent::{compact_ephemeral_history, compact_history_keeping, slim_written_files};
+use crate::core::subagent::{compact_ephemeral_history, compact_history_keeping, slim_written_files, FACT_LINE, NOTED};
 use crate::interfaces::tui_hud;
 use crate::tools::mcp_client::McpSession;
 use crate::tools::{execute_tool, is_edit_tool, ToolCtx, ToolOutput};
@@ -21,20 +21,27 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Instant;
 
-/// Estimación barata de tokens (~3.2 chars/token para código y español mezclados + overhead por mensaje).
+/// Tokens de un texto: ~3,2 caracteres por token en código y español, pero uno por cifra. Contar las
+/// cifras como letras dejaba un registro con fechas en la mitad de lo que ocupa, y desbordaba la ventana.
+fn text_tokens(text: &str) -> usize {
+    let digits = text.bytes().filter(u8::is_ascii_digit).count();
+    (text.len() - digits) * 10 / 32 + digits
+}
+
+/// Estimación barata de tokens, con overhead por mensaje.
 pub fn estimate_tokens(messages: &[ChatMessage]) -> usize {
-    let chars: usize = messages
+    let tokens: usize = messages
         .iter()
         .map(|m| {
-            m.content.as_ref().map(|c| c.len()).unwrap_or(0)
-                + m.reasoning_content.as_ref().map(|c| c.len()).unwrap_or(0)
+            m.content.as_deref().map_or(0, text_tokens)
+                + m.reasoning_content.as_deref().map_or(0, text_tokens)
                 + m.tool_calls
                     .as_ref()
-                    .map(|tcs| tcs.iter().map(|t| t.function.arguments.len() + t.function.name.len() + 16).sum())
+                    .map(|tcs| tcs.iter().map(|t| text_tokens(&t.function.arguments) + text_tokens(&t.function.name) + 5).sum::<usize>())
                     .unwrap_or(0)
         })
         .sum();
-    chars * 10 / 32 + messages.len() * 8
+    tokens + messages.len() * 8
 }
 
 /// Estimación de tokens de los schemas de tools enviados en cada llamada.
@@ -44,6 +51,65 @@ pub fn estimate_schema_tokens(tools: &Option<Vec<Value>>) -> usize {
         .and_then(|t| serde_json::to_string(t).ok())
         .map(|s| s.len() * 10 / 32)
         .unwrap_or(0)
+}
+
+/// Lo que ocupa el historial según el servidor. Su cuenta incluye los schemas, que el presupuesto ya
+/// tiene descontados: sin restarlos aquí se resumiría con un tercio de una ventana de 16K libre.
+fn history_tokens(used: usize, schemas: usize) -> usize {
+    used.saturating_sub(schemas)
+}
+
+pub(crate) const NOTES_SYSTEM: &str = "Eliges qué líneas de un archivo hacen falta para una tarea. Respondes solo con sus números.";
+
+/// Lecturas largas que el modelo ya vio y que están a punto de salir del contexto: (mensaje, ruta).
+/// Las de archivos que luego cambió no cuentan: lo que decían ya no vale.
+fn reads_to_note(messages: &[ChatMessage]) -> Vec<(usize, String)> {
+    const MIN_CHARS: usize = 2400;
+    let last = messages.iter().rposition(|m| m.role == "assistant").unwrap_or(0);
+    let mut paths: HashMap<&str, String> = HashMap::new();
+    let mut found: Vec<(usize, String)> = Vec::new();
+    for (i, m) in messages.iter().enumerate() {
+        for tc in m.tool_calls.iter().flatten() {
+            let args: Value = serde_json::from_str(&tc.function.arguments).unwrap_or_default();
+            let Some(path) = args["path"].as_str().map(|p| p.replace('\\', "/")) else { continue };
+            if is_edit_tool(&tc.function.name) {
+                found.retain(|(_, p)| *p != path);
+            } else if tc.function.name == "read_file" {
+                paths.insert(&tc.id, path);
+            }
+        }
+        let Some(text) = m.content.as_ref().filter(|t| m.role == "tool" && i < last && t.len() > MIN_CHARS && t.starts_with("Archivo: ")) else { continue };
+        if let Some(path) = m.tool_call_id.as_deref().and_then(|id| paths.get(id)) {
+            // Releído: basta con anotar la última vez
+            found.retain(|(j, p)| p != path || messages[*j].content.as_ref() != Some(text));
+            found.push((i, path.clone()));
+        }
+    }
+    found
+}
+
+/// Copia del resultado de `read_file` las líneas cuyos números señaló el modelo. Los números los pone
+/// el modelo y el texto lo pone el archivo, así que un dato anotado no puede estar deformado.
+fn quoted_lines(answer: &str, read: &str, path: &str) -> Vec<String> {
+    const MAX_LINES: usize = 12;
+    let source: HashMap<usize, &str> =
+        read.lines().filter_map(|l| l.split_once(" | ").and_then(|(n, t)| Some((n.trim().parse().ok()?, t.trim())))).collect();
+    let mut wanted: Vec<usize> = Vec::new();
+    for part in answer.split(|c: char| !(c.is_ascii_digit() || c == '-')) {
+        let (a, b) = part.split_once('-').unwrap_or((part, part));
+        let (Ok(a), Ok(b)) = (a.parse::<usize>(), b.parse::<usize>()) else { continue };
+        wanted.extend((a..=b.min(a.saturating_add(MAX_LINES))).filter(|n| source.get(n).is_some_and(|t| !t.is_empty())));
+    }
+    wanted.sort_unstable();
+    wanted.dedup();
+    let partial = wanted.len() >= MAX_LINES;
+    wanted.truncate(MAX_LINES);
+    let mut lines: Vec<String> =
+        wanted.iter().map(|n| format!("{}{}:{} — {}", FACT_LINE, path, n, source[n].chars().take(240).collect::<String>())).collect();
+    if partial {
+        lines.push(format!("{}{}: puede haber MÁS líneas como estas; no las cuentes a partir de aquí: `search_code` da el total exacto", FACT_LINE, path));
+    }
+    lines
 }
 
 /// Recorta salidas de herramientas antiguas (conserva las `keep_last` más recientes intactas).
@@ -58,7 +124,7 @@ pub fn shrink_tool_outputs(messages: &mut [ChatMessage], keep_last: usize, max_c
     let cut = tool_idx.len().saturating_sub(keep_last);
     for &i in &tool_idx[..cut] {
         if let Some(c) = messages[i].content.as_mut() {
-            if c.chars().count() > max_chars {
+            if c.chars().count() > max_chars && !c.starts_with(NOTED) {
                 let head: String = c.chars().take(max_chars).collect();
                 *c = format!("{}… [salida antigua recortada]", head);
                 changed = true;
@@ -66,6 +132,43 @@ pub fn shrink_tool_outputs(messages: &mut [ChatMessage], keep_last: usize, max_c
         }
     }
     changed
+}
+
+/// Índices de los resultados que el modelo aún no ha visto: los posteriores a su último mensaje.
+fn unseen_outputs(messages: &[ChatMessage]) -> Vec<usize> {
+    let from = messages.iter().rposition(|m| m.role == "assistant").map_or(0, |i| i + 1);
+    (from..messages.len()).filter(|&i| messages[i].role == "tool").collect()
+}
+
+const HELD: &str = "[NO ENTREGADO] Este resultado no cabe junto a los anteriores: TODAVÍA NO HAS VISTO su contenido, así que no concluyas nada sobre él. Anota lo que necesites de los que sí ves y vuelve a pedir este solo.";
+
+/// Si lo recién leído no cabe, entrega los primeros resultados y dice cuáles faltan. Recortarlos sin
+/// más haría creer al modelo que esos archivos no traen lo que busca.
+fn hold_back_unseen(messages: &mut [ChatMessage], budget: usize) -> bool {
+    let unseen = unseen_outputs(messages);
+    let mut changed = false;
+    for &i in unseen.iter().skip(1).rev() {
+        if estimate_tokens(messages) <= budget {
+            return changed;
+        }
+        if messages[i].content.as_ref().is_some_and(|c| c.len() > HELD.len()) {
+            messages[i].content = Some(HELD.to_string());
+            changed = true;
+        }
+    }
+    let over = estimate_tokens(messages).saturating_sub(budget);
+    let Some(c) = unseen.first().filter(|_| over > 0).and_then(|&i| messages[i].content.as_mut()) else {
+        return changed;
+    };
+    let keep = c.len().saturating_sub(over * 4 + 400).max(400);
+    if keep >= c.len() {
+        return changed;
+    }
+    let mut end = (0..=keep).rev().find(|&n| c.is_char_boundary(n)).unwrap_or(0);
+    end = c[..end].rfind('\n').unwrap_or(end);
+    let missing = c[end..].lines().count();
+    *c = format!("{}\n[CORTADO AQUÍ] No cabe entero: faltan unas {missing} líneas que TODAVÍA NO HAS VISTO. Pide ese tramo antes de concluir nada sobre él.", &c[..end]);
+    true
 }
 
 /// Descarta el razonamiento de los pasos antiguos (conserva los `keep_last` más recientes).
@@ -173,19 +276,69 @@ impl<'a> AgentRunner<'a> {
             changed |= slim_written_files(messages);
         }
         if estimate_tokens(messages) > budget {
-            changed |= shrink_tool_outputs(messages, 2, 1200);
+            let unseen = unseen_outputs(messages).len();
+            changed |= shrink_tool_outputs(messages, unseen.max(2), 1200);
         }
         if estimate_tokens(messages) > budget && messages.len() >= 6 {
             compact_history_keeping(messages, budget / 4);
             changed = true;
         }
         if estimate_tokens(messages) > budget {
-            changed |= shrink_tool_outputs(messages, 0, 400);
+            let unseen = unseen_outputs(messages).len();
+            changed |= shrink_tool_outputs(messages, unseen, 400);
         }
         if estimate_tokens(messages) > budget {
             changed |= drop_old_reasoning(messages, 0);
         }
+        if estimate_tokens(messages) > budget {
+            changed |= hold_back_unseen(messages, budget);
+        }
         changed
+    }
+
+    /// Antes de que una lectura salga del contexto, el modelo señala qué líneas necesita y el programa
+    /// las conserva. Sin esto lo leído se olvida, y se relee sin fin o se rellena con invenciones.
+    pub async fn note_reads(&mut self, messages: &mut [ChatMessage], p: &LlmParams<'_>) {
+        const MAX_READS: usize = 6;
+        let reads = reads_to_note(messages);
+        if reads.is_empty() || self.sources.is_some_and(|s| s.time_is_up()) {
+            return;
+        }
+        let request = messages.iter().skip(1).find(|m| m.role == "user").and_then(|m| m.content.clone()).unwrap_or_default();
+        let request: String = request.chars().take(3000).collect();
+        // Señalar líneas no necesita pensar, y pensarlo gastaría la respuesta entera
+        let mut extra = p.extra_body.clone();
+        if let Some(kwargs) = extra.as_mut().and_then(|e| e.get_mut("chat_template_kwargs")).filter(|k| k.is_object()) {
+            kwargs["enable_thinking"] = Value::Bool(false);
+        }
+        let mut kept = 0;
+        for (i, path) in reads.into_iter().rev().take(MAX_READS) {
+            let Some(read) = messages[i].content.clone() else { continue };
+            let ask = [
+                ChatMessage::system(NOTES_SYSTEM),
+                ChatMessage::user(format!(
+                    "TAREA:\n{request}\n\n{read}\n\nEste texto se va a retirar. ¿Qué líneas contienen datos necesarios para la TAREA? Responde solo con sus números separados por comas, 12 como máximo, o 0 si ninguna."
+                )),
+            ];
+            let call = self.client.chat(ChatRequest {
+                model: p.model,
+                messages: &ask,
+                tools: None,
+                temperature: p.temperature,
+                max_tokens: 1024,
+                strip_thinking: true,
+                extra_body: extra.clone(),
+            });
+            let Ok(Ok(r)) = tokio::time::timeout(std::time::Duration::from_secs(180), call).await else { break };
+            let lines = quoted_lines(&r.content, &read, &path);
+            if !lines.is_empty() {
+                kept += lines.len().min(12);
+                messages[i].content = Some(format!("{} {}\n{}", NOTED, path, lines.join("\n")));
+            }
+        }
+        if kept > 0 {
+            tui_hud::push_notice(self.depth, false, &format!("📝 @{}: {} líneas útiles anotadas antes de aliviar el contexto", self.agent, kept));
+        }
     }
 
     /// Alivio del contexto de un modelo que trabaja por su cuenta: primero suelta lo que ya está en
@@ -193,7 +346,7 @@ impl<'a> AgentRunner<'a> {
     pub async fn relieve_direct(&mut self, messages: &mut Vec<ChatMessage>, p: &LlmParams<'_>, used: usize) -> Option<&'static str> {
         let limit = self.prompt_budget(p.model, p.max_tokens, &p.tools).await * 9 / 10;
         let before = estimate_tokens(messages);
-        if used.max(before) < limit {
+        if history_tokens(used, estimate_schema_tokens(&p.tools)).max(before) < limit {
             return None;
         }
         drop_old_reasoning(messages, 2);
@@ -201,6 +354,7 @@ impl<'a> AgentRunner<'a> {
         if estimate_tokens(messages) * 10 < limit * 7 {
             return Some("archivos ya escritos retirados del contexto");
         }
+        self.note_reads(messages, p).await;
         compact_history_keeping(messages, limit / 4);
         self.loop_guard.note_compaction();
         Some("historial resumido")
@@ -216,8 +370,14 @@ impl<'a> AgentRunner<'a> {
             drop_past_reasoning(messages);
         }
         let budget = self.prompt_budget(p.model, p.max_tokens, &p.tools).await;
+        if estimate_tokens(messages) > budget {
+            self.note_reads(messages, p).await;
+        }
         if Self::fit_to_budget(messages, budget) {
             self.loop_guard.note_compaction();
+            if unseen_outputs(messages).iter().any(|&i| messages[i].content.as_ref().is_some_and(|c| c.starts_with(HELD))) {
+                self.loop_guard.forget_results();
+            }
             tui_hud::push_notice(
                 self.depth,
                 false,
@@ -537,6 +697,94 @@ mod tests {
         // Varios cientos de tokens solo en schemas: en una ventana de 8K no es despreciable
         assert!(t > 300, "schemas estimados: {}", t);
         assert_eq!(estimate_schema_tokens(&None), 0);
+    }
+
+    #[test]
+    fn a_log_full_of_digits_is_not_underestimated() {
+        // Medido con Qwen3.5-4B: 200 líneas así son 6494 tokens; con ~3,2 caracteres por token salían 3347
+        let log: String = (0..200).map(|i| format!("{:4} | 2026-05-{:02}T{:02}:{:02}:00 INFO norte riego en curso\n", i + 1, i / 24 + 1, i % 24, i * 7 % 60)).collect();
+        let n = text_tokens(&log);
+        assert!((5200..7800).contains(&n), "{n}");
+        assert_eq!(text_tokens(&"palabra ".repeat(400)), 1000, "el texto normal no cambia");
+    }
+
+    #[test]
+    fn tool_schemas_are_not_counted_twice() {
+        // 16K, 4096 de respuesta y 2500 de schemas: caben unos 8300 de historial, 10800 con schemas
+        let limit = (16384 - 4096 - 512 - 2500) * 9 / 10;
+        assert!(history_tokens(8600, 2500) < limit, "aún queda sitio");
+        assert!(history_tokens(11000, 2500) >= limit, "ya toca aliviar");
+    }
+
+    #[test]
+    fn noted_lines_are_copied_from_the_file_and_survive_summaries() {
+        let body = |n: usize| {
+            let mut t = format!("Archivo: d/{n}.md (Mostrando líneas 1..90 de 90)\n");
+            t.extend((1..=90).map(|l| if l == 60 { format!("  {l} | Causa confirmada: fallo {n}.\n") } else { format!("  {l} | {l} ronda con lectura normal y sin cambios\n") }));
+            t
+        };
+        let step = |id: &str, tool: &str, path: &str, out: String| {
+            let mut a = ChatMessage::assistant("");
+            a.tool_calls = Some(vec![crate::core::client::ToolCall {
+                id: id.into(),
+                call_type: "function".into(),
+                function: crate::core::client::FunctionCall { name: tool.into(), arguments: serde_json::json!({ "path": path }).to_string() },
+            }]);
+            [a, ChatMessage::tool_result(id, tool, out)]
+        };
+        let mut msgs = vec![ChatMessage::system("s"), ChatMessage::user("resume las causas")];
+        for n in 1..=3 {
+            msgs.extend(step(&n.to_string(), "read_file", &format!("d/{n}.md"), body(n)));
+        }
+        let reads = reads_to_note(&msgs);
+        assert_eq!(reads.iter().map(|r| r.1.as_str()).collect::<Vec<_>>(), ["d/1.md", "d/2.md"], "lo último aún no lo ha visto");
+
+        let lines = quoted_lines("Líneas 60, 999 y 0", &body(1), "d/1.md");
+        assert_eq!(lines, ["- DATO d/1.md:60 — Causa confirmada: fallo 1."], "solo líneas que existen, con el texto del archivo");
+        assert!(quoted_lines("0", &body(1), "d/1.md").is_empty());
+        assert_eq!(quoted_lines("5-7", &body(1), "d/1.md").len(), 3);
+        let many = quoted_lines("1-40", &body(1), "d/1.md");
+        assert!(many.len() == 13 && many[12].contains("puede haber MÁS"), "un apunte parcial lo dice");
+
+        for (i, path) in reads {
+            let l = quoted_lines("60", msgs[i].content.as_ref().unwrap(), &path);
+            msgs[i].content = Some(format!("{} {}\n{}", NOTED, path, l.join("\n")));
+        }
+        for round in 4..=6 {
+            compact_history_keeping(&mut msgs, 0);
+            msgs.extend(step(&round.to_string(), "list_files", "d", "x".into()));
+            msgs.extend(step(&format!("b{round}"), "list_files", "d", "x".into()));
+        }
+        let memory = msgs[2].content.clone().unwrap();
+        assert!((1..=2).all(|n| memory.matches(&format!("- DATO d/{n}.md:60 — Causa confirmada: fallo {n}.")).count() == 1), "{memory}");
+
+        // Un archivo que después cambió no necesita apuntes
+        let mut edited = vec![ChatMessage::system("s"), ChatMessage::user("u")];
+        edited.extend(step("1", "read_file", "d/1.md", body(1)));
+        edited.extend(step("2", "write_file", "d/1.md", "[OK]".into()));
+        assert!(reads_to_note(&edited).is_empty());
+    }
+
+    #[test]
+    fn unseen_results_are_never_cut_in_silence() {
+        let body = |n: usize| (0..120).map(|l| format!("{l} informe {n}: lectura normal\n")).collect::<String>();
+        let mut msgs = vec![ChatMessage::system("s"), ChatMessage::user("resume"), ChatMessage::assistant("leo")];
+        msgs.extend((1..=5).map(|n| ChatMessage::tool_result(n.to_string(), "read_file", body(n))));
+        let budget = estimate_tokens(&msgs) / 2;
+        assert!(AgentRunner::fit_to_budget(&mut msgs, budget));
+        assert!(estimate_tokens(&msgs) <= budget);
+        let text = |i: usize| msgs[i + 2].content.clone().unwrap();
+        assert_eq!(text(1), body(1), "lo que cabe llega entero");
+        assert!(text(5).starts_with("[NO ENTREGADO]"));
+        assert!((1..=5).all(|n| text(n) == body(n) || text(n).starts_with("[NO ENTREGADO]")));
+
+        // Un único resultado enorme se corta diciendo cuánto falta
+        let mut one = vec![ChatMessage::system("s"), ChatMessage::user("lee"), ChatMessage::assistant("leo")];
+        one.push(ChatMessage::tool_result("a", "read_file", body(1).repeat(4)));
+        let budget = estimate_tokens(&one) / 2;
+        AgentRunner::fit_to_budget(&mut one, budget);
+        assert!(estimate_tokens(&one) <= budget);
+        assert!(one[3].content.as_ref().unwrap().contains("[CORTADO AQUÍ]"));
     }
 
     #[test]

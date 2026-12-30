@@ -1,6 +1,7 @@
 //! Tests end-to-end con un servidor OpenAI-compatible simulado (SSE real sobre TCP):
 //! validan los bucles agénticos completos sin necesitar llama.cpp.
 
+use crate::core::runtime::NOTES_SYSTEM;
 use crate::config::HarnessConfig;
 use crate::core::client::LlamaClient;
 use crate::core::orchestrator::run_orchestrator;
@@ -105,8 +106,15 @@ async fn start_mock(script: Vec<Reply>) -> (String, Arc<Mock>) {
                     let _ = sock.write_all(resp.as_bytes()).await;
                     return;
                 }
-                m.requests.lock().unwrap().push(body);
-                let reply = m.script.lock().unwrap().pop_front().unwrap_or_else(|| sse_text("(sin guion)"));
+                // La consulta de apuntes no es un turno: se contesta aparte, sin gastar el guion
+                let noting = body["messages"][0]["content"].as_str().is_some_and(|c| c.starts_with(NOTES_SYSTEM));
+                let reply = if noting {
+                    m.other.lock().unwrap().push(("APUNTES".into(), body));
+                    sse_text("200")
+                } else {
+                    m.requests.lock().unwrap().push(body);
+                    m.script.lock().unwrap().pop_front().unwrap_or_else(|| sse_text("(sin guion)"))
+                };
                 let resp = match reply {
                     Reply::Sse(b) => format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -919,6 +927,31 @@ async fn what_was_read_travels_with_the_assignment_and_missing_files_are_noticed
     assert!(last_user_text(&reqs[4]).contains("ENTREGA INCOMPLETA"));
     let report = reqs[5].to_string();
     assert!(report.contains("Estado: INCOMPLETE") && report.contains("no existe x.txt"), "{}", report);
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[tokio::test]
+async fn what_was_read_is_noted_before_it_leaves_the_context() {
+    let ws = tmp_ws("apuntes");
+    for n in ["a.txt", "b.txt", "c.txt", "d.txt"] {
+        let text: String = (1..=250).map(|l| if l == 200 { format!("Causa: fallo de {n}\n") } else { format!("{l} lectura normal\n") }).collect();
+        std::fs::write(ws.join(n), text).unwrap();
+    }
+    let read = |p: &str| sse_tool_call("read_file", json!({ "path": p }));
+    let (url, mock) = start_mock(vec![read("a.txt"), read("b.txt"), read("c.txt"), read("d.txt"), sse_text("Informe")]).await;
+    let mut cfg = config(&url, "");
+    cfg.autonomy = "direct".into();
+    cfg.context_budget.delegate_above_tokens = Some(0);
+    let client = LlamaClient::new(cfg.server.clone()).unwrap();
+    run_orchestrator(&client, &cfg, &ws, "resume las causas").await.unwrap();
+    assert!(mock.other.lock().unwrap().iter().any(|(k, _)| k == "APUNTES"));
+    let reqs = mock.requests.lock().unwrap();
+    let seen = reqs.last().unwrap()["messages"].to_string();
+    // Cada causa sigue a la vista: anotada, o en la lectura que aún está entera
+    for n in ["a.txt", "b.txt", "c.txt", "d.txt"] {
+        assert!(seen.contains(&format!("Causa: fallo de {n}")), "{n}: {seen}");
+    }
+    assert!(seen.contains("- DATO a.txt:200 — Causa: fallo de a.txt"), "{seen}");
     let _ = std::fs::remove_dir_all(&ws);
 }
 

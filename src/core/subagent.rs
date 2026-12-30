@@ -497,6 +497,7 @@ pub async fn run_subagent_with_sources(
             };
             if resp.prompt_tokens >= threshold && messages.len() >= 6 {
                 let before_len = messages.len();
+                runner.note_reads(&mut messages, &params).await;
                 compact_history_keeping(&mut messages, threshold / 4);
                 runner.loop_guard.note_compaction();
                 tui_hud::push_notice(
@@ -751,9 +752,15 @@ pub(crate) fn slim_written_files(messages: &mut [ChatMessage]) -> bool {
     changed
 }
 
+/// Comienzo de una lectura de la que ya solo quedan las líneas anotadas.
+pub(crate) const NOTED: &str = "[ANOTADO]";
+const MAX_FACTS: usize = 40;
 const DONE_LINE: &str = "- HECHO: ";
 const ABSENT_LINE: &str = "- NO EXISTE: ";
 const UNMATCHED_LINE: &str = "- SIN COINCIDENCIAS en el proyecto: ";
+
+/// Línea de un archivo leído, copiada por el programa porque el modelo la señaló como útil.
+pub(crate) const FACT_LINE: &str = "- DATO ";
 
 /// Lo que ya está en el disco y lo que se comprobó que no existe, sacado de los resultados y no de lo que
 /// el modelo recuerde. Sin esto, tras un resumen se repite trabajo terminado o se niega haberlo hecho.
@@ -762,6 +769,7 @@ fn proven_facts(messages: &[ChatMessage]) -> Vec<String> {
     let mut calls: HashMap<&str, (&str, Value)> = HashMap::new();
     let (mut done, mut absent): (Vec<(String, String)>, Vec<String>) = (Vec::new(), Vec::new());
     let mut unmatched: Vec<String> = Vec::new();
+    let mut read: Vec<String> = Vec::new();
     let mut note_done = |absent: &mut Vec<String>, path: String, how: String| {
         absent.retain(|p| *p != path);
         done.retain(|(p, _)| *p != path);
@@ -773,6 +781,13 @@ fn proven_facts(messages: &[ChatMessage]) -> Vec<String> {
             calls.insert(&tc.id, (&tc.function.name, args));
         }
         let Some(text) = m.content.as_deref() else { continue };
+        if text.starts_with(NOTED) || (m.role == "user" && !is_user_request(m)) {
+            for l in text.lines().filter(|l| l.starts_with(FACT_LINE)) {
+                if !read.iter().any(|r| r == l) {
+                    read.push(l.to_string());
+                }
+            }
+        }
         if m.role == "user" && !is_user_request(m) {
             for l in text.lines() {
                 if let Some((p, how)) = l.strip_prefix(DONE_LINE).and_then(|l| l.split_once(" — ")) {
@@ -818,6 +833,7 @@ fn proven_facts(messages: &[ChatMessage]) -> Vec<String> {
             }
             // Lo recién escrito puede contener lo que antes no aparecía
             unmatched.clear();
+            read.retain(|r| !r.starts_with(&format!("{}{}:", FACT_LINE, path)));
             note_done(&mut absent, path, how);
         }
     }
@@ -825,7 +841,8 @@ fn proven_facts(messages: &[ChatMessage]) -> Vec<String> {
     let absent = absent.iter().skip(absent.len().saturating_sub(MAX)).map(|p| format!("{}{}", ABSENT_LINE, p));
     let unmatched = &unmatched[unmatched.len().saturating_sub(MAX)..];
     let unmatched = (!unmatched.is_empty()).then(|| format!("{}{}", UNMATCHED_LINE, unmatched.join(" · ")));
-    done.chain(absent).chain(unmatched).collect()
+    let read = read.split_off(read.len().saturating_sub(MAX_FACTS));
+    done.chain(absent).chain(unmatched).chain(read).collect()
 }
 
 /// Compacta los mensajes intermedios de una sesión larga (subagente o TI Manager)
@@ -900,6 +917,8 @@ pub(crate) fn compact_history_keeping(messages: &mut Vec<ChatMessage>, tail_toke
                     }
                 }
             }
+            // Sus datos ya van en la lista de lo comprobado
+            "tool" if msg.content.as_ref().is_some_and(|t| t.starts_with(NOTED)) => {}
             "tool" => {
                 if let Some(text) = &msg.content {
                     let mut first_lines: String =
@@ -926,7 +945,7 @@ pub(crate) fn compact_history_keeping(messages: &mut Vec<ChatMessage>, tail_toke
                     for line in text.lines() {
                         if line.starts_with(REQUEST_LINE) {
                             request_lines.push(line.to_string());
-                        } else if [DONE_LINE, ABSENT_LINE, UNMATCHED_LINE].iter().any(|p| line.starts_with(p)) {
+                        } else if [DONE_LINE, ABSENT_LINE, UNMATCHED_LINE, FACT_LINE].iter().any(|p| line.starts_with(p)) {
                             continue;
                         } else if line.starts_with("- ") || line.starts_with("  ↳ ") {
                             ledger_lines.push(line.chars().take(max_chars + 60).collect());
@@ -950,7 +969,7 @@ pub(crate) fn compact_history_keeping(messages: &mut Vec<ChatMessage>, tail_toke
     }
     let facts = proven_facts(messages.get(1..end_compact_idx).unwrap_or_default());
     if !facts.is_empty() {
-        request_lines.push("Comprobado por el programa (lo HECHO está en el disco: no lo repitas ni digas que falta; revísalo o sigue con lo que quede):".into());
+        request_lines.push("Comprobado por el programa (lo HECHO está en el disco: no lo repitas ni digas que falta; revísalo o sigue con lo que quede. Cada DATO es una línea copiada tal cual del archivo: úsala sin volver a leerlo):".into());
         request_lines.extend(facts);
     }
     request_lines.append(&mut ledger_lines);
