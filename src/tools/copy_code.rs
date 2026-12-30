@@ -1184,7 +1184,16 @@ impl Part {
             (0..unit.items.len()).filter(|k| mine(&unit.items[*k])).collect()
         };
         for n in names {
-            let found = having(n);
+            let mut found = having(n);
+            if found.is_empty() {
+                // `alertas` por `Alertas`: vale si solo hay un nombre así
+                let alike: BTreeSet<&String> =
+                    unit.items.iter().filter(|i| i.sort == Sort::Decl).flat_map(|i| &i.names).filter(|x| x.to_lowercase() == n.to_lowercase()).collect();
+                if let (1, Some(x)) = (alike.len(), alike.first()) {
+                    notes.push(format!("En {} el nombre es `{}`, no `{}`.", label, x, n));
+                    found = having(x);
+                }
+            }
             if found.is_empty() {
                 let all: Vec<&str> = unit.items.iter().filter(|i| i.sort == Sort::Decl).flat_map(|i| &i.names).map(String::as_str).collect();
                 return Err(format!(
@@ -1735,6 +1744,10 @@ mod tests {
         assert_eq!(m.text, "import { join } from 'node:path';\n\nconst A = 1;\nconst B = A + 1;\n\nexport function usa() { return join('a', String(B)); }\n");
         assert!(m.notes[0].contains("A, B"));
         let e = run("d.js", None, &[("src/a.js#nada", src)], false, &[]).unwrap_err();
+        let m = run("src/d.js", None, &[("src/a.js#USA", src)], false, &[]).unwrap();
+        assert!(m.text.contains("export function usa()") && m.notes[0].contains("`usa`, no `USA`"), "{:?}", m.notes);
+        let two = "const caja = 1;\nclass Caja {}\n";
+        assert!(run("d.js", None, &[("src/a.js#CAJA", two)], false, &[]).is_err(), "con dos candidatos no se elige");
         assert!(e.contains("`nada`") && e.contains("SOBRA"), "{}", e);
         // Archivo entero: rutas relativas ajustadas y aviso de lo que se ejecuta solo
         let m = run("otra/d.js", None, &[("src/a.js", src)], false, &[]).unwrap();
