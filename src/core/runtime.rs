@@ -97,6 +97,8 @@ pub struct AgentRunner<'a> {
     /// Herramientas de servidores MCP abiertos para este agente (se cierran con él).
     pub mcp: McpSession,
     blind_blocks: HashMap<PathBuf, usize>,
+    /// Archivos grandes que ya se avisó de que iban a quedar en mucho menos.
+    shrink_told: HashSet<PathBuf>,
 }
 
 const MAX_BLIND_BLOCKS: usize = 2;
@@ -131,6 +133,7 @@ impl<'a> AgentRunner<'a> {
             direct: false,
             known_files: HashSet::new(),
             blind_blocks: HashMap::new(),
+            shrink_told: HashSet::new(),
             mcp: McpSession::default(),
         }
     }
@@ -316,6 +319,10 @@ impl<'a> AgentRunner<'a> {
             tui_hud::push_notice(self.depth, true, &format!("⚠️ @{} iba a sobrescribir un archivo sin leerlo.", self.agent));
             return ToolOutput { text: msg, ok: false, mutated: false };
         }
+        if let Some(msg) = self.big_loss(name, file.as_deref(), &tc.function.arguments) {
+            tui_hud::push_notice(self.depth, true, &format!("⚠️ @{} iba a reducir un archivo a menos de la mitad.", self.agent));
+            return ToolOutput { text: msg, ok: false, mutated: false };
+        }
         let retyped = self.retyped_sources(name, &tc.function.arguments);
         if let Some(from) = retyped.as_ref().filter(|_| !self.direct && !self.told_to_copy) {
             self.told_to_copy = true;
@@ -450,6 +457,22 @@ impl<'a> AgentRunner<'a> {
         known.dedup();
         let from = crate::tools::copy_code::retyped(args["content"].as_str()?, &target, &known)?;
         Some(from.iter().map(|f| format!("`{}`", crate::core::assignment::relative(self.workspace, f))).collect::<Vec<_>>().join(", "))
+    }
+
+    /// Reescribir de memoria un archivo grande suele dejar fuera la mayor parte. Se avisa una vez por archivo.
+    fn big_loss(&mut self, tool: &str, file: Option<&Path>, raw_args: &str) -> Option<String> {
+        const BIG: usize = 150;
+        let file = file.filter(|f| tool == "write_file" && !self.shrink_told.contains(*f))?;
+        let old = std::fs::read_to_string(file).ok()?.lines().count();
+        let new = serde_json::from_str::<Value>(raw_args).ok()?["content"].as_str()?.lines().count();
+        if old < BIG || new * 2 >= old {
+            return None;
+        }
+        self.shrink_told.insert(file.to_path_buf());
+        Some(format!(
+            "[ERROR PÉRDIDA DE CONTENIDO]: el archivo tiene {} líneas y tu versión solo {}; no se escribió nada. Para corregir algo usa `apply_diff`, que conserva el resto. Si de verdad debe quedar así, repite la escritura.",
+            old, new
+        ))
     }
 
     /// `write_file` reemplaza el archivo entero: si ya existe, el agente debe haberlo leído.

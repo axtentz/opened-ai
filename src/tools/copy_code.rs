@@ -1037,6 +1037,8 @@ pub struct Merged {
     pub text: String,
     pub notes: Vec<String>,
     pub copied: usize,
+    /// Qué ofrece y de qué depende el archivo resultante, leído del propio resultado.
+    pub summary: String,
 }
 
 fn is_code(path: &str) -> bool {
@@ -1601,6 +1603,25 @@ fn assemble(req: &Request, lang: Lang, dest: Option<Unit>, parts: Vec<Part>, mut
     };
     // Lo escrito tiene que poder leerse igual de bien que lo que había
     let check = Unit::new(lang, req.dest, &out.text).map_err(|e| format!("[ERROR copy_code]: el resultado no quedaría bien ({}); no se escribió nada.", e))?;
+    let public: Vec<&str> = check.items.iter().filter(|i| i.sort == Sort::Decl && (i.exported || lang == Lang::Py))
+        .flat_map(|i| &i.names).map(String::as_str).filter(|n| lang != Lang::Py || !n.starts_with('_')).collect();
+    let mut deps: Vec<String> = check.items.iter().filter(|i| i.sort == Sort::Import).flat_map(|i| match parse_import(&check, i) {
+        Import::Binds(b) => b.into_iter().map(|b| if b.module.is_empty() { b.name } else { b.module }).collect(),
+        Import::Plain(t) => vec![t],
+    }).collect();
+    deps.sort();
+    deps.dedup();
+    let list = |v: &[&str]| match v.len() {
+        0 => "nada".to_string(),
+        n if n > 40 => format!("{} y {} más", v[..40].join(", "), n - 40),
+        _ => v.join(", "),
+    };
+    out.summary = format!(
+        "Comprobado por el programa: {} {}; importa de: {}.",
+        if lang == Lang::Py { "define" } else { "exporta" },
+        list(&public),
+        list(&deps.iter().map(String::as_str).collect::<Vec<_>>())
+    );
     let mut names = HashSet::new();
     if lang == Lang::Js {
         let fresh: HashSet<&String> = parts.iter().flat_map(|p| p.items().flat_map(|i| &i.names)).collect();
@@ -1695,6 +1716,7 @@ mod tests {
         let again = run("todo.js", Some(&m.text), &files, true, &[]).unwrap();
         assert_eq!(again.text.matches("class Pedidos").count(), 1, "{}", again.text);
         assert_eq!((again.text.as_str(), again.copied), (m.text.as_str(), 0));
+        assert_eq!(m.summary, "Comprobado por el programa: exporta Pedidos, Clientes; importa de: nada.");
         // Uno solo de los ya copiados, sin pedir nada o con otro nombre: tampoco se duplica
         for renames in [&[][..], &[("clientes.js", "Clientes", "Otra")][..]] {
             let one = run("todo.js", Some(&m.text), &files[1..], false, renames).unwrap();

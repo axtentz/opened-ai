@@ -1213,7 +1213,7 @@ async fn copy_code_tool(ctx: &ToolCtx<'_>, args: &Value) -> ToolOutput {
         Err(e) => return ToolOutput::err(e),
     };
     if original.as_ref().is_some_and(|o| o.content == merged.text) {
-        return ToolOutput::ok(format!("[OK] {} ya tenía todo lo que pides copiar ({} líneas); no se cambió nada. Esa parte está hecha.", dest.display(), merged.text.lines().count()));
+        return ToolOutput::ok(format!("[OK] {} ya tenía todo lo que pides copiar ({} líneas); no se cambió nada. Esa parte está hecha. {}", dest.display(), merged.text.lines().count(), merged.summary));
     }
     if let Err(e) = sandbox::enforce(sandbox::classify_write(), ctx.approval("copy_code", &rel)).await {
         return ToolOutput::err(e);
@@ -1229,11 +1229,12 @@ async fn copy_code_tool(ctx: &ToolCtx<'_>, args: &Value) -> ToolOutput {
         notes.push(format!("… y {} aviso(s) más del mismo tipo.", merged.notes.len() + extra - notes.len()));
     }
     ToolOutput::ok(format!(
-        "[OK] Copiado en {}: {} elemento(s) de {} archivo(s), exactos (el archivo tiene {} líneas). No hace falta que lo reescribas ni lo releas entero.\n{}{}{}",
+        "[OK] Copiado en {}: {} elemento(s) de {} archivo(s), exactos (el archivo tiene {} líneas). No hace falta que lo reescribas ni lo releas entero. {}\n{}{}{}",
         dest.display(),
         merged.copied,
         files,
         merged.text.lines().count(),
+        merged.summary,
         notes.iter().map(|n| format!("- {}", n)).collect::<Vec<_>>().join("\n"),
         if notes.is_empty() { "" } else { "\n" },
         diag

@@ -312,7 +312,7 @@ impl OwnWork {
                 _ => size,
             }
         };
-        if cost <= self.limit / 8 {
+        if cost <= self.limit / 4 {
             return None;
         }
         if self.refused_in != step {
@@ -340,6 +340,12 @@ impl OwnWork {
     /// Suma lo hecho y devuelve el aviso la primera vez que se pasa del límite escribiendo.
     fn add(&mut self, tool: &str, raw_args: &str, output: &str) -> Option<String> {
         let wrote = is_edit_tool(tool);
+        if tool == "copy_code" && output.starts_with("[OK]") {
+            // Lo pesado ya está hecho sin leerlo: queda comprobar, y eso no es una tarea larga
+            self.delegated();
+            self.unread.clear();
+            return None;
+        }
         if wrote {
             self.used += raw_args.len() * 10 / 32;
         } else if matches!(tool, "read_file" | "web_rag" | "search_code") {

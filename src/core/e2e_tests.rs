@@ -1065,3 +1065,23 @@ async fn copying_most_of_a_folder_names_the_file_left_behind() {
     assert_eq!(std::fs::read_to_string(ws.join("todo.js")).unwrap().matches("export const").count(), 4);
     let _ = std::fs::remove_dir_all(&ws);
 }
+
+#[tokio::test]
+async fn a_big_file_is_not_replaced_by_a_fragment_without_a_warning() {
+    let ws = tmp_ws("perdida");
+    let whole = (0..300).map(|i| format!("linea {}\n", i)).collect::<String>();
+    std::fs::write(ws.join("a.txt"), &whole).unwrap();
+    let write = |t: &str| sse_tool_call("write_file", json!({ "path": "a.txt", "content": t }));
+    let read = sse_tool_call("read_file", json!({ "path": "a.txt" }));
+    let script = vec![read, write("solo esto\n"), write("solo esto\n"), sse_text("Hecho.")];
+    let (url, mock) = start_mock(script).await;
+    let mut cfg = config(&url, CODER);
+    cfg.autonomy = "direct".into();
+    let client = LlamaClient::new(cfg.server.clone()).unwrap();
+    run_orchestrator(&client, &cfg, &ws, "resume a.txt").await.unwrap();
+    let reqs = mock.requests.lock().unwrap();
+    let last_tool = |i: usize| reqs[i]["messages"].as_array().unwrap().iter().rev().find(|m| m["role"] == "tool").unwrap()["content"].as_str().unwrap().to_string();
+    assert!(last_tool(2).contains("300 líneas y tu versión solo 1"), "{}", last_tool(2));
+    assert!(last_tool(3).starts_with("[OK]"), "si insiste, se respeta: {}", last_tool(3));
+    let _ = std::fs::remove_dir_all(&ws);
+}
