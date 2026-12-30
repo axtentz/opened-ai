@@ -86,6 +86,8 @@ pub struct AgentRunner<'a> {
     pub depth: usize,
     pub allowed: Vec<String>,
     pub loop_guard: LoopGuard,
+    /// Ya se le dijo que copie en vez de reescribir: se dice una vez.
+    told_to_copy: bool,
     /// Fuentes que el encargo obliga a leer antes de escribir.
     pub sources: Option<&'a SourceGate>,
     /// Modelo capaz: trabaja por su cuenta, sin los frenos pensados para modelos pequeños.
@@ -124,6 +126,7 @@ impl<'a> AgentRunner<'a> {
             depth,
             allowed,
             loop_guard: LoopGuard::new(2),
+            told_to_copy: false,
             sources: None,
             direct: false,
             known_files: HashSet::new(),
@@ -313,6 +316,16 @@ impl<'a> AgentRunner<'a> {
             tui_hud::push_notice(self.depth, true, &format!("⚠️ @{} iba a sobrescribir un archivo sin leerlo.", self.agent));
             return ToolOutput { text: msg, ok: false, mutated: false };
         }
+        let retyped = self.retyped_sources(name, &tc.function.arguments);
+        if let Some(from) = retyped.as_ref().filter(|_| !self.direct && !self.told_to_copy) {
+            self.told_to_copy = true;
+            tui_hud::push_notice(self.depth, true, &format!("⚠️ @{} estaba reescribiendo código que ya existe.", self.agent));
+            return ToolOutput {
+                text: format!("[CÓDIGO YA EXISTENTE]: la mayor parte de lo que ibas a escribir ya está en {}; no se escribió nada, porque al teclearlo de memoria se pierden partes. Usa `copy_code` con esos archivos en `from`: los copia exactos. Si de verdad quieres tu versión, repite la escritura.", from),
+                ok: false,
+                mutated: false,
+            };
+        }
         if let Err(msg) = self.loop_guard.check_call(name, &tc.function.arguments) {
             tui_hud::push_notice(self.depth, true, &format!("⚠️ {}", msg));
             return ToolOutput { text: msg, ok: false, mutated: false };
@@ -376,6 +389,10 @@ impl<'a> AgentRunner<'a> {
                 self.loop_guard.note_mutation();
             }
         }
+        if let Some(from) = retyped.filter(|_| out.ok && !self.told_to_copy) {
+            self.told_to_copy = true;
+            out.text.push_str(&format!("\n\n[CONSEJO]: gran parte de esto ya estaba en {}. Para lo que falte, `copy_code` lo copia exacto sin reescribirlo.", from));
+        }
         if let Some(advice) = self.loop_guard.nudge() {
             tui_hud::push_notice(self.depth, false, &format!("🔁 @{}: varias consultas sin nada nuevo; se le avisa.", self.agent));
             out.text.push_str(&format!("\n\n{}", advice));
@@ -417,6 +434,22 @@ impl<'a> AgentRunner<'a> {
             );
         }
         Some(out)
+    }
+
+    /// Archivos ya leídos que se están volviendo a teclear, para nombrárselos al modelo.
+    fn retyped_sources(&self, tool: &str, raw_args: &str) -> Option<String> {
+        if self.told_to_copy || !matches!(tool, "write_file" | "append_file") || !self.allowed.iter().any(|t| t == "copy_code") {
+            return None;
+        }
+        let args: Value = serde_json::from_str(raw_args).ok()?;
+        let target = self.workspace.join(args["path"].as_str()?);
+        let target = target.canonicalize().unwrap_or(target);
+        let mut known: Vec<PathBuf> = self.known_files.iter().cloned().collect();
+        known.extend(self.sources.map(|s| s.seen()).unwrap_or_default());
+        known.sort();
+        known.dedup();
+        let from = crate::tools::copy_code::retyped(args["content"].as_str()?, &target, &known)?;
+        Some(from.iter().map(|f| format!("`{}`", crate::core::assignment::relative(self.workspace, f))).collect::<Vec<_>>().join(", "))
     }
 
     /// `write_file` reemplaza el archivo entero: si ya existe, el agente debe haberlo leído.

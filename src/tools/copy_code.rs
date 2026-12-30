@@ -1039,6 +1039,92 @@ pub struct Merged {
     pub copied: usize,
 }
 
+fn is_code(path: &str) -> bool {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| Regex::new(r"(?i)\.(js|mjs|cjs|jsx|ts|mts|cts|tsx|py|rs|go|java|kt|cs|c|h|cpp|hpp|php|rb|swift|css|scss|sql)$").unwrap()).is_match(path)
+}
+
+/// La petición es juntar o repartir código que ya existe: la llamada a `copy_code` que lo hace. Un modelo
+/// pequeño rara vez la descubre solo entre tantas herramientas.
+pub fn hint(workspace: &Path, text: &str) -> Option<String> {
+    static VERB: OnceLock<Regex> = OnceLock::new();
+    static PATH: OnceLock<Regex> = OnceLock::new();
+    let verb = VERB.get_or_init(|| {
+        Regex::new(r"(?i)\b(un(e|ir|irlos|irlas|ifica\w*)|fusion\w*|junt(a|ar|alos|alas|arlos)|combin(a|ar|e|es|ing)|consolid\w*|agrup\w*|muev\w*|mover\w*|extra(e|er|elos)|separ(a|ar|alos)|divid\w*|merge|join|move|split|extract|export(e|en|ar|a) las)\b").unwrap()
+    });
+    if !verb.is_match(text) {
+        return None;
+    }
+    let path = PATH.get_or_init(|| Regex::new(r"[\p{L}\p{N}_.\-*]*[/\\][\p{L}\p{N}_./\\\-*]*|[\p{L}\p{N}_\-]+\.\w{1,4}\b").unwrap());
+    let (mut from, mut dest): (Vec<String>, Option<String>) = (Vec::new(), None);
+    for m in path.find_iter(text) {
+        let p = m.as_str().replace('\\', "/");
+        let p = p.trim_end_matches(['.', '/']).trim_start_matches("./").to_string();
+        let real = workspace.join(&p);
+        let found = if p.is_empty() || p.starts_with('/') {
+            None
+        } else if real.is_dir() {
+            let mut exts: BTreeMap<String, usize> = BTreeMap::new();
+            for f in std::fs::read_dir(&real).ok()?.flatten().filter(|f| f.path().is_file()) {
+                let name = f.file_name().to_string_lossy().into_owned();
+                if is_code(&name) {
+                    *exts.entry(name.rsplit('.').next().unwrap_or("").to_string()).or_default() += 1;
+                }
+            }
+            exts.into_iter().filter(|(_, n)| *n > 1).max_by_key(|(_, n)| *n).map(|(e, _)| format!("{}/*.{}", p, e))
+        } else {
+            Some(p).filter(|p| is_code(p))
+        };
+        match found {
+            Some(p) if real.exists() || p.contains('*') => {
+                if !from.contains(&p) {
+                    from.push(p);
+                }
+            }
+            Some(p) => dest = dest.or(Some(p)),
+            None => {}
+        }
+    }
+    // Un archivo suelto dentro de una carpeta ya incluida sobra
+    let globs: Vec<String> = from.iter().filter_map(|p| p.split_once('*').map(|x| x.0.to_string())).collect();
+    from.retain(|p| p.contains('*') || !globs.iter().any(|g| p.starts_with(g)));
+    let several = from.len() > 1 || !globs.is_empty();
+    if from.is_empty() || !(several || dest.is_some()) {
+        return None;
+    }
+    let call = serde_json::json!({ "path": dest.unwrap_or_else(|| "ARCHIVO_NUEVO".into()), "from": from });
+    Some(format!(
+        "[CONSEJO DEL PROGRAMA]: ese código ya existe. Para juntarlo, repartirlo o moverlo no lo leas, no lo encargues y no lo reescribas: llama a `copy_code` con {} (para una sola parte, \"archivo#Nombre\"). Lo copia exacto en segundos y te avisa si hay nombres repetidos. Después comprueba el resultado y ajusta lo que falte con `apply_diff`.",
+        call
+    ))
+}
+
+/// Archivos de `known` cuyo código se está volviendo a teclear en `content`, si es la mayor parte.
+pub fn retyped(content: &str, target: &Path, known: &[PathBuf]) -> Option<Vec<PathBuf>> {
+    const MIN_LINES: usize = 40;
+    let useful = |l: &str| l.trim().chars().count() >= 12;
+    let lines: Vec<&str> = content.lines().filter(|l| useful(l)).map(str::trim).collect();
+    if lines.len() < MIN_LINES || !is_code(&target.to_string_lossy()) {
+        return None;
+    }
+    let mut hits = vec![false; lines.len()];
+    let mut from = Vec::new();
+    for f in known.iter().rev().filter(|f| f.extension() == target.extension() && f.as_path() != target).take(40) {
+        let Ok(t) = std::fs::read_to_string(f) else { continue };
+        let theirs: HashSet<&str> = t.lines().filter(|l| useful(l)).map(str::trim).collect();
+        let mut n = 0;
+        for i in (0..lines.len()).filter(|i| theirs.contains(lines[*i])) {
+            n += usize::from(!hits[i]);
+            hits[i] = true;
+        }
+        if n >= 5 {
+            from.push(f.clone());
+        }
+    }
+    from.reverse();
+    (!from.is_empty() && hits.iter().filter(|h| **h).count() * 2 >= lines.len()).then_some(from)
+}
+
 /// `archivo`, `archivo#Nombre,otro` o `archivo#L10-40`.
 pub fn parse_pick(raw: &str) -> Result<(String, Pick), String> {
     static R: OnceLock<Regex> = OnceLock::new();
@@ -1679,5 +1765,44 @@ mod tests {
         assert!(run("t.go", None, &[("a.go#L2-9", "a\nb\n")], false, &[]).unwrap_err().contains("2 líneas"));
         assert!(run("t.go", None, &[("a.go#Cosa", "a\n")], false, &[]).is_err());
         assert!(parse_pick("a.go#L5-2").is_err());
+    }
+
+    #[test]
+    fn requests_about_existing_code_get_the_exact_call() {
+        let d = std::env::temp_dir().join(format!("oai-hint-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("src/modulos")).unwrap();
+        for f in ["src/modulos/a.js", "src/modulos/b.js", "src/app.js", "util.py", "otro.py"] {
+            std::fs::write(d.join(f), "x").unwrap();
+        }
+        let call = |t: &str| hint(&d, t).map(|h| h[h.find('{').unwrap()..=h.find('}').unwrap()].to_string());
+        for (text, want) in [
+            ("Une las clases de src/modulos/ en un solo archivo, src/todo.js, que no importe nada de src/modulos/.", Some(r#"{"from":["src/modulos/*.js"],"path":"src/todo.js"}"#)),
+            ("Crea src/todo.js que exporte las 8 clases de src/modulos/a.js y `src/modulos/b.js`", Some(r#"{"from":["src/modulos/a.js","src/modulos/b.js"],"path":"src/todo.js"}"#)),
+            ("merge util.py and otro.py into all.py", Some(r#"{"from":["util.py","otro.py"],"path":"all.py"}"#)),
+            ("Extrae la clase Menu de src/app.js a src/menu.js", Some(r#"{"from":["src/app.js"],"path":"src/menu.js"}"#)),
+            ("Mueve el botón a la derecha en src/app.js", None),
+            ("Corrige el fallo de src/modulos/a.js y de src/modulos/b.js", None),
+            ("Une las tablas de docs/manual.md", None),
+        ] {
+            assert_eq!(call(text).as_deref(), want, "{}", text);
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn retyping_a_file_is_noticed_and_new_code_is_not() {
+        let d = std::env::temp_dir().join(format!("oai-retype-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let body = |k: &str, n: usize| (0..n).map(|i| format!("  const {}{} = calcular({});\n", k, i, i)).collect::<String>();
+        let (a, b, t) = (d.join("a.js"), d.join("b.js"), d.join("todo.js"));
+        std::fs::write(&a, body("a", 60)).unwrap();
+        std::fs::write(&b, body("b", 60)).unwrap();
+        let known = [a.clone(), b.clone(), t.clone()];
+        assert_eq!(retyped(&(body("a", 30) + &body("b", 30) + &body("z", 20)), &t, &known), Some(vec![a.clone(), b]));
+        assert_eq!(retyped(&(body("a", 30) + &body("z", 60)), &t, &known), None);
+        assert_eq!(retyped(&body("a", 20), &t, &known), None);
+        // Reescribir el propio archivo no es copiar otro
+        assert_eq!(retyped(&body("a", 60), &a, std::slice::from_ref(&a)), None);
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

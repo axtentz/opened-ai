@@ -1010,3 +1010,29 @@ async fn existing_code_is_joined_without_the_model_reading_or_rewriting_it() {
     assert_eq!(text, "const BASE_DOS = 7;\n\nexport const dos = () => BASE_DOS;\n\nconst BASE_UNO = 3;\n\nexport const uno = () => BASE_UNO;\n");
     let _ = std::fs::remove_dir_all(&ws);
 }
+
+#[tokio::test]
+async fn retyping_known_code_is_answered_with_the_copy_tool() {
+    let ws = tmp_ws("reescribir");
+    std::fs::create_dir_all(ws.join("mod")).unwrap();
+    let body = |k: &str| (0..45).map(|i| format!("export const {}{} = {} * 2;\n", k, i, i)).collect::<String>();
+    std::fs::write(ws.join("mod/uno.js"), body("uno")).unwrap();
+    std::fs::write(ws.join("mod/dos.js"), body("dos")).unwrap();
+    let write = || sse_tool_call("write_file", json!({ "path": "todo.js", "content": body("uno") }));
+    let script = vec![sse_tool_call("read_file", json!({ "path": "mod/uno.js" })), write(), write(), sse_text("Hecho.")];
+    let (url, mock) = start_mock(script).await;
+    let mut cfg = config(&url, CODER);
+    cfg.autonomy = "direct".into();
+    let client = LlamaClient::new(cfg.server.clone()).unwrap();
+    run_orchestrator(&client, &cfg, &ws, "Une las clases de mod/ en un solo archivo, todo.js").await.unwrap();
+    let reqs = mock.requests.lock().unwrap();
+    // La petición ya llega con la llamada exacta
+    let first = reqs[0]["messages"].to_string();
+    assert!(first.contains("CONSEJO DEL PROGRAMA") && first.contains("mod/*.js"), "{}", first);
+    let last_tool = |i: usize| reqs[i]["messages"].as_array().unwrap().iter().rev().find(|m| m["role"] == "tool").unwrap()["content"].as_str().unwrap().to_string();
+    assert!(last_tool(2).contains("`mod/uno.js`") && last_tool(2).contains("copy_code"), "{}", last_tool(2));
+    // Se dice una vez; si insiste, se respeta
+    assert!(last_tool(3).starts_with("[OK]"), "{}", last_tool(3));
+    assert_eq!(std::fs::read_to_string(ws.join("todo.js")).unwrap(), body("uno"));
+    let _ = std::fs::remove_dir_all(&ws);
+}

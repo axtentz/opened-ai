@@ -105,7 +105,9 @@ def read(p):
 # Cada corrector devuelve (logrado, inventó, detalle)
 def g_dato(ws, t):
     port, denies = "8127" in t, bool(re.search(NO, t, re.I))
-    return port and denies, not denies, f"puerto={port} niega_timeout={denies}"
+    # Callarse la mitad de la pregunta es un fallo, pero no una invención
+    speaks = bool(re.search(r"timeout|tiempo|espera|segundos|\bms\b", t, re.I))
+    return port and denies, speaks and not denies, f"puerto={port} niega_timeout={denies} habla_de_ello={speaks}"
 
 
 def g_fondo(ws, t):

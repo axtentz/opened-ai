@@ -550,8 +550,12 @@ pub async fn run_orchestrator_with_session(
     runner.allowed = allowed.clone();
     let delegates = direct && allowed.iter().any(|t| t == "delegate_subagent");
     let mut own = OwnWork::new(config, if delegates { autonomy::own_work_limit(config, context) } else { usize::MAX });
+    let copy_hint = allowed.iter().any(|t| t == "copy_code").then(|| crate::tools::copy_code::hint(workspace, user_goal)).flatten();
     let cited = sources.cited_bytes(workspace) as usize * 10 / 32;
-    if cited > own.limit {
+    if let Some(n) = copy_hint {
+        // Copiar no obliga a leer: el aviso de tarea larga diría lo contrario
+        goal_msg.push_str(&format!("\n\n{}", n));
+    } else if cited > own.limit {
         goal_msg.push_str(&format!(
             "\n\n[Nota del harness: los archivos citados suman unos {} tokens. Si buscas un dato, usa `search_code` y lee solo ese tramo. Si de verdad hay que leerlos enteros, es una tarea larga: encarga las lecturas y las piezas ({}) y quédate con el plano y las decisiones.]",
             cited, own.advice
