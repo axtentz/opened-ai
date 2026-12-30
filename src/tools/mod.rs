@@ -1073,6 +1073,8 @@ pub fn copy_sources(workspace: &Path, args: &Value) -> Result<Vec<(String, copy_
     let dest = args["path"].as_str().unwrap_or("").replace('\\', "/");
     let mut out = Vec::new();
     for raw in string_list(&args["from"]) {
+        // «archivo#Nombre=Nuevo» es un cambio de nombre puesto en `from`: se copia el archivo entero
+        let raw = if raw.contains('=') { raw.split('#').next().unwrap_or("").to_string() } else { raw };
         let (path, pick) = copy_code::parse_pick(&raw)?;
         let path = path.replace('\\', "/");
         let is_dir = workspace.join(&path).is_dir();
@@ -1152,9 +1154,16 @@ async fn copy_code_tool(ctx: &ToolCtx<'_>, args: &Value) -> ToolOutput {
         return ToolOutput::err("[ERROR copy_code]: los archivos suman más de 8 MB; no se escribió nada. Copia menos por llamada.");
     }
     let mut renames = Vec::new();
-    for r in string_list(&args["rename"]) {
+    let mut wanted = string_list(&args["rename"]);
+    for f in string_list(&args["from"]) {
+        if let Some((file, names)) = f.split_once('#').filter(|(_, n)| n.contains('=')) {
+            wanted.extend(names.split(',').filter(|n| n.contains('=')).map(|n| format!("{}#{}", file, n)));
+        }
+    }
+    for r in wanted {
         let parsed = r.split_once('#').and_then(|(f, n)| n.split_once('=').map(|(a, b)| (f.trim().replace('\\', "/"), bare_name(a), bare_name(b))));
         match parsed.filter(|(_, a, b)| !a.is_empty() && !b.is_empty() && b.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$')) {
+            Some((_, a, b)) if a == b => {}
             Some(x) => renames.push(x),
             None => return ToolOutput::err(format!("[ERROR copy_code]: `rename` no entiende «{}»; usa «archivo#Nombre=NombreNuevo». No se escribió nada.", r)),
         }
@@ -1174,6 +1183,11 @@ async fn copy_code_tool(ctx: &ToolCtx<'_>, args: &Value) -> ToolOutput {
     });
     let merged = match merged {
         Ok(m) => m,
+        Err(e) if e.contains("`on_conflict`") => {
+            // La llamada ya escrita: un modelo pequeño se pierde si tiene que renombrar a mano
+            let call = json!({ "path": rel.replace('\\', "/"), "from": args["from"], "on_conflict": "rename" });
+            return ToolOutput::err(format!("{}\nNo hace falta leer los archivos. Llamada que lo resuelve: `copy_code` con {}", e, call));
+        }
         Err(e) => return ToolOutput::err(e),
     };
     if original.as_ref().is_some_and(|o| o.content == merged.text) {
