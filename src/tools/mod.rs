@@ -1111,6 +1111,27 @@ fn bare_name(s: &str) -> String {
     words.join(" ")
 }
 
+/// Si se copian varios archivos de una carpeta, los de la misma clase que quedaron fuera: al escribir la
+/// lista a mano es fácil olvidar uno.
+fn left_out(sources: &[copy_code::Source], dest: &Path) -> Option<String> {
+    const FEW: usize = 6;
+    let first = &sources.first()?.path;
+    let (dir, ext) = (first.parent()?, first.extension());
+    if sources.len() < 3 || sources.iter().any(|s| s.path.parent() != Some(dir)) {
+        return None;
+    }
+    let mut rest: Vec<String> = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|f| f.path())
+        .filter(|p| p.is_file() && p.extension() == ext && p.file_name() != dest.file_name() && !sources.iter().any(|s| s.path.file_name() == p.file_name()))
+        .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .collect();
+    rest.sort();
+    (!rest.is_empty() && rest.len() <= FEW)
+        .then(|| format!("OJO: en la misma carpeta también está {} y no iba en esta copia. Si lo necesitas, cópialo aparte al mismo destino.", rest.join(", ")))
+}
+
 async fn copy_code_tool(ctx: &ToolCtx<'_>, args: &Value) -> ToolOutput {
     let Some(p_str) = args["path"].as_str() else {
         return ToolOutput::err("[ERROR]: Falta el parámetro 'path'");
@@ -1174,6 +1195,7 @@ async fn copy_code_tool(ctx: &ToolCtx<'_>, args: &Value) -> ToolOutput {
         Err(_) => None,
     };
     let files = sources.len();
+    let missing = left_out(&sources, &dest);
     let merged = copy_code::merge(copy_code::Request {
         dest: &dest,
         existing: original.as_ref().map(|t| t.content.as_str()),
@@ -1201,9 +1223,10 @@ async fn copy_code_tool(ctx: &ToolCtx<'_>, args: &Value) -> ToolOutput {
         return ToolOutput::err(format!("[ERROR escribiendo {}]: {}", dest.display(), e));
     }
     let diag = diagnostics::run_post_edit_diagnostics(ctx.workspace, &dest).await;
-    let mut notes: Vec<String> = merged.notes.iter().take(12).cloned().collect();
-    if merged.notes.len() > notes.len() {
-        notes.push(format!("… y {} aviso(s) más del mismo tipo.", merged.notes.len() - notes.len()));
+    let mut notes: Vec<String> = missing.into_iter().chain(merged.notes.iter().take(12).cloned()).collect();
+    let extra = notes.len().saturating_sub(merged.notes.len().min(12));
+    if merged.notes.len() + extra > notes.len() {
+        notes.push(format!("… y {} aviso(s) más del mismo tipo.", merged.notes.len() + extra - notes.len()));
     }
     ToolOutput::ok(format!(
         "[OK] Copiado en {}: {} elemento(s) de {} archivo(s), exactos (el archivo tiene {} líneas). No hace falta que lo reescribas ni lo releas entero.\n{}{}{}",

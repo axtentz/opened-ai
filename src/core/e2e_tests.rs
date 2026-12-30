@@ -1043,3 +1043,25 @@ async fn retyping_known_code_is_answered_with_the_copy_tool() {
     assert_eq!(std::fs::read_to_string(ws.join("todo.js")).unwrap(), body("uno"));
     let _ = std::fs::remove_dir_all(&ws);
 }
+
+#[tokio::test]
+async fn copying_most_of_a_folder_names_the_file_left_behind() {
+    let ws = tmp_ws("olvidado");
+    std::fs::create_dir_all(ws.join("mod")).unwrap();
+    for n in ["a", "b", "c", "d"] {
+        std::fs::write(ws.join(format!("mod/{}.js", n)), format!("export const {} = 1;\n", n)).unwrap();
+    }
+    let copy = |from: &[&str]| sse_tool_call("copy_code", json!({ "path": "todo.js", "from": from }));
+    let script = vec![copy(&["mod/a.js", "mod/b.js", "mod/c.js"]), copy(&["mod/*.js"]), sse_text("Hecho.")];
+    let (url, mock) = start_mock(script).await;
+    let mut cfg = config(&url, CODER);
+    cfg.autonomy = "direct".into();
+    let client = LlamaClient::new(cfg.server.clone()).unwrap();
+    run_orchestrator(&client, &cfg, &ws, "une mod/ en todo.js").await.unwrap();
+    let reqs = mock.requests.lock().unwrap();
+    let last_tool = |i: usize| reqs[i]["messages"].as_array().unwrap().iter().rev().find(|m| m["role"] == "tool").unwrap()["content"].as_str().unwrap().to_string();
+    assert!(last_tool(1).contains("también está d.js"), "{}", last_tool(1));
+    assert!(last_tool(2).starts_with("[OK] Copiado") && !last_tool(2).contains("OJO"), "{}", last_tool(2));
+    assert_eq!(std::fs::read_to_string(ws.join("todo.js")).unwrap().matches("export const").count(), 4);
+    let _ = std::fs::remove_dir_all(&ws);
+}
