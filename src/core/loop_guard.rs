@@ -341,6 +341,10 @@ pub struct LoopGuard {
     nudges: usize,
     /// Búsquedas sin nada nuevo desde la última novedad.
     empty: usize,
+    /// Búsquedas sin una sola coincidencia desde el último avance, aunque entre medias se abran archivos.
+    misses: usize,
+    miss_nudges: usize,
+    absent: Vec<String>,
 }
 
 impl LoopGuard {
@@ -355,6 +359,9 @@ impl LoopGuard {
             reread: Vec::new(),
             nudges: 0,
             empty: 0,
+            misses: 0,
+            miss_nudges: 0,
+            absent: Vec::new(),
         }
     }
 
@@ -400,8 +407,18 @@ impl LoopGuard {
             // Una edición que no se aplicó no es un avance aunque cada intento sea distinto
             first_time && (ok || !crate::tools::is_edit_tool(tool_name))
         };
+        if let Some(q) = crate::tools::no_match(tool_name, arguments, text) {
+            self.misses += 1;
+            if !self.absent.contains(&q) {
+                self.absent.push(q);
+            }
+        }
         if news {
+            let kept = (self.misses, self.miss_nudges, std::mem::take(&mut self.absent));
             self.note_progress();
+            if is_lookup(tool_name) {
+                (self.misses, self.miss_nudges, self.absent) = kept;
+            }
             return;
         }
         self.stale += 1;
@@ -437,8 +454,14 @@ impl LoopGuard {
 
     /// Aviso para el modelo cuando lleva varias consultas sin averiguar nada nuevo.
     pub fn nudge(&mut self) -> Option<String> {
+        let missed = self.misses / NUDGE_EVERY > self.miss_nudges;
+        self.miss_nudges = self.misses / NUDGE_EVERY;
         if self.stale / NUDGE_EVERY <= self.nudges {
-            return None;
+            // Ya buscó lo mismo de muchas formas: que no aparezca es la respuesta
+            return missed.then(|| {
+                let all = self.absent.iter().rev().take(10).map(|s| format!("«{}»", s)).collect::<Vec<_>>().join(", ");
+                format!("[NO APARECE EN EL PROYECTO]: {}. Si es lo que te preguntan, la respuesta es que no existe: dilo así e indica dónde miraste. Si ya tienes el resto, contesta.", all)
+            });
         }
         self.nudges = self.stale / NUDGE_EVERY;
         let list = |v: &[String]| v.iter().rev().take(6).map(|s| format!("«{}»", s)).collect::<Vec<_>>().join(", ");
@@ -464,6 +487,8 @@ impl LoopGuard {
         (self.stale, self.nudges, self.empty) = (0, 0, 0);
         self.searched.clear();
         self.reread.clear();
+        (self.misses, self.miss_nudges) = (0, 0);
+        self.absent.clear();
     }
 
     /// El agente sigue insistiendo sin obtener nada nuevo: seguir no va a cambiar el resultado.
@@ -727,5 +752,24 @@ mod tests {
         assert!(malformed_tool_call_hint("Listo: corregí el bug en main.go.", &allowed).is_none());
         // Un JSON de ejemplo con un `name` que no es tool tampoco
         assert!(malformed_tool_call_hint(r#"Ejemplo: {"name": "Juan"}"#, &allowed).is_none());
+    }
+
+    #[test]
+    fn many_searches_without_a_match_are_an_answer_even_between_readings() {
+        let mut g = LoopGuard::new(2);
+        let mut notes = Vec::new();
+        for i in 0..6 {
+            let q = format!(r#"{{"query":"termino {}"}}"#, i);
+            g.note_result("search_code", &q, &format!("Sin coincidencias para 'termino {}'", i), true);
+            notes.extend(g.nudge());
+            g.note_result("read_file", &format!(r#"{{"path":"f{}.js"}}"#, i), &format!("contenido distinto número {}", i), true);
+            notes.extend(g.nudge());
+        }
+        assert_eq!(notes.len(), 1, "{:?}", notes);
+        assert!(notes[0].starts_with("[NO APARECE") && notes[0].contains("«termino 0»") && notes[0].contains("«termino 5»"));
+        // Solo avisa: buscar sigue abierto
+        assert!(g.check_call("search_code", r#"{"query":"otra"}"#).is_ok());
+        g.note_result("write_file", r#"{"path":"c","content":"x"}"#, "[OK]", true);
+        assert_eq!((g.misses, g.absent.len()), (0, 0));
     }
 }

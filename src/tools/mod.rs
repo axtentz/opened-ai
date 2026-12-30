@@ -1059,6 +1059,16 @@ pub fn compact_log_output(raw: &str, max_chars: usize) -> String {
 
 const MAX_PROJECT_MEMORY_CHARS: usize = 4000;
 
+/// Lo que se buscó en todo el proyecto sin encontrar ni una coincidencia.
+pub fn no_match(tool: &str, raw_args: &str, output: &str) -> Option<String> {
+    if tool != "search_code" || !output.starts_with("Sin coincidencias para") {
+        return None;
+    }
+    let args: Value = serde_json::from_str(raw_args).ok()?;
+    let limited = args.as_object()?.iter().any(|(k, v)| k != "query" && v.as_str().is_some_and(|s| !s.trim().is_empty()));
+    args["query"].as_str().filter(|q| !limited && !q.trim().is_empty()).map(|q| q.trim().chars().take(50).collect())
+}
+
 fn string_list(v: &Value) -> Vec<String> {
     match v {
         Value::String(s) => s.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect(),

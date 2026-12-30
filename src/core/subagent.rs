@@ -753,6 +753,7 @@ pub(crate) fn slim_written_files(messages: &mut [ChatMessage]) -> bool {
 
 const DONE_LINE: &str = "- HECHO: ";
 const ABSENT_LINE: &str = "- NO EXISTE: ";
+const UNMATCHED_LINE: &str = "- SIN COINCIDENCIAS en el proyecto: ";
 
 /// Lo que ya está en el disco y lo que se comprobó que no existe, sacado de los resultados y no de lo que
 /// el modelo recuerde. Sin esto, tras un resumen se repite trabajo terminado o se niega haberlo hecho.
@@ -760,6 +761,7 @@ fn proven_facts(messages: &[ChatMessage]) -> Vec<String> {
     const MAX: usize = 12;
     let mut calls: HashMap<&str, (&str, Value)> = HashMap::new();
     let (mut done, mut absent): (Vec<(String, String)>, Vec<String>) = (Vec::new(), Vec::new());
+    let mut unmatched: Vec<String> = Vec::new();
     let mut note_done = |absent: &mut Vec<String>, path: String, how: String| {
         absent.retain(|p| *p != path);
         done.retain(|(p, _)| *p != path);
@@ -777,10 +779,16 @@ fn proven_facts(messages: &[ChatMessage]) -> Vec<String> {
                     note_done(&mut absent, p.to_string(), how.to_string());
                 } else if let Some(p) = l.strip_prefix(ABSENT_LINE).filter(|p| !absent.iter().any(|a| a == p)) {
                     absent.push(p.to_string());
+                } else if let Some(list) = l.strip_prefix(UNMATCHED_LINE) {
+                    unmatched.extend(list.split(" · ").map(str::to_string));
                 }
             }
         }
         let Some((tool, args)) = m.tool_call_id.as_deref().filter(|_| m.role == "tool").and_then(|id| calls.get(id)) else { continue };
+        if let Some(q) = crate::tools::no_match(tool, &args.to_string(), text) {
+            unmatched.retain(|u| *u != q);
+            unmatched.push(q);
+        }
         let Some(path) = args["path"].as_str().map(|p| p.replace('\\', "/")) else { continue };
         if *tool == "read_file" {
             absent.retain(|p| *p != path);
@@ -802,12 +810,16 @@ fn proven_facts(messages: &[ChatMessage]) -> Vec<String> {
             if text.contains("SYNTAX ERROR") {
                 how.push_str("; quedó con un error de sintaxis");
             }
+            // Lo recién escrito puede contener lo que antes no aparecía
+            unmatched.clear();
             note_done(&mut absent, path, how);
         }
     }
     let done = done.iter().skip(done.len().saturating_sub(MAX)).map(|(p, how)| format!("{}{} — {}", DONE_LINE, p, how));
     let absent = absent.iter().skip(absent.len().saturating_sub(MAX)).map(|p| format!("{}{}", ABSENT_LINE, p));
-    done.chain(absent).collect()
+    let unmatched = &unmatched[unmatched.len().saturating_sub(MAX)..];
+    let unmatched = (!unmatched.is_empty()).then(|| format!("{}{}", UNMATCHED_LINE, unmatched.join(" · ")));
+    done.chain(absent).chain(unmatched).collect()
 }
 
 /// Compacta los mensajes intermedios de una sesión larga (subagente o TI Manager)
@@ -908,7 +920,7 @@ pub(crate) fn compact_history_keeping(messages: &mut Vec<ChatMessage>, tail_toke
                     for line in text.lines() {
                         if line.starts_with(REQUEST_LINE) {
                             request_lines.push(line.to_string());
-                        } else if line.starts_with(DONE_LINE) || line.starts_with(ABSENT_LINE) {
+                        } else if [DONE_LINE, ABSENT_LINE, UNMATCHED_LINE].iter().any(|p| line.starts_with(p)) {
                             continue;
                         } else if line.starts_with("- ") || line.starts_with("  ↳ ") {
                             ledger_lines.push(line.chars().take(max_chars + 60).collect());
@@ -1361,6 +1373,8 @@ mod tests {
         step(&mut msgs, "read_file", j(r#"{"path":"src/finanzas.js"}"#), "[ERROR leyendo src/finanzas.js]: no existe");
         step(&mut msgs, "copy_code", j(r#"{"path":"todo.js","from":["mod/*.js"]}"#), "[OK] Copiado en todo.js");
         step(&mut msgs, "write_file", j(r#"{"path":"fallo.js","content":"x"}"#), "[ERROR escribiendo]");
+        step(&mut msgs, "search_code", j(r#"{"query":"timeout"}"#), "Sin coincidencias para 'timeout'");
+        step(&mut msgs, "search_code", j(r#"{"query":"conn"}"#), "Sin coincidencias para 'conn'");
         for round in 0..4 {
             for i in 0..30 {
                 step(&mut msgs, "read_file", serde_json::json!({ "path": format!("m{}-{}.js", round, i) }), "contenido");
@@ -1370,12 +1384,13 @@ mod tests {
             assert_eq!(memory.matches("- HECHO: todo.js — copiado exacto de mod/*.js").count(), 1, "{}", memory);
             assert_eq!(memory.matches("- NO EXISTE: src/finanzas.js").count(), 1, "{}", memory);
             assert!(!memory.contains("HECHO: fallo.js"));
+            assert_eq!(memory.matches("- SIN COINCIDENCIAS en el proyecto: timeout · conn\n").count(), 1, "{}", memory);
         }
         step(&mut msgs, "write_file", j(r#"{"path":"src/finanzas.js","content":"x"}"#), "[OK] Archivo escrito");
         step(&mut msgs, "read_file", j(r#"{"path":"a"}"#), "x");
         step(&mut msgs, "read_file", j(r#"{"path":"b"}"#), "x");
         compact_history_keeping(&mut msgs, 0);
         let memory = msgs[2].content.clone().unwrap();
-        assert!(memory.contains("- HECHO: src/finanzas.js — escrito") && !memory.contains("NO EXISTE"), "{}", memory);
+        assert!(memory.contains("- HECHO: src/finanzas.js — escrito") && !memory.contains("NO EXISTE") && !memory.contains("SIN COINCIDENCIAS"), "{}", memory);
     }
 }
