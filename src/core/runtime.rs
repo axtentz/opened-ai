@@ -339,7 +339,7 @@ impl<'a> AgentRunner<'a> {
             agent: &self.agent,
             allowed: &self.allowed,
         };
-        let out = if name.starts_with("mcp__") {
+        let mut out = if name.starts_with("mcp__") {
             let max_chars = self.config.context_budget.max_shell_output_chars;
             self.mcp.call(&self.agent, name, &tc.function.arguments, max_chars).await
         } else {
@@ -365,6 +365,10 @@ impl<'a> AgentRunner<'a> {
             } else {
                 self.loop_guard.note_mutation();
             }
+        }
+        if let Some(advice) = self.loop_guard.nudge() {
+            tui_hud::push_notice(self.depth, false, &format!("🔁 @{}: varias consultas sin nada nuevo; se le avisa.", self.agent));
+            out.text.push_str(&format!("\n\n{}", advice));
         }
         events::emit(AgentEvent::ToolEnd {
             id: tc.id.clone(),

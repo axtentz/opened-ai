@@ -253,6 +253,39 @@ const POLL_REPEATS: usize = 6;
 /// Un bloqueo pesa como varias llamadas que no aportaron nada; al llegar al total, el bucle está demostrado.
 const BLOCK_WEIGHT: usize = 5;
 const STUCK_AT: usize = 20;
+/// Consultas seguidas sin nada nuevo antes de decírselo al modelo; se repite cada tantas.
+const NUDGE_EVERY: usize = 6;
+
+/// Herramientas que solo miran: su valor está en las líneas que enseñan, no en cómo se pidieron.
+fn is_lookup(tool: &str) -> bool {
+    matches!(tool, "read_file" | "search_code" | "find_files" | "list_files" | "shell_exec" | "git_diff")
+}
+
+fn file_name(path: &str) -> String {
+    path.replace('\\', "/").rsplit('/').next().unwrap_or("").trim().to_lowercase()
+}
+
+fn hash_of(parts: &[&str]) -> u64 {
+    let mut h = DefaultHasher::new();
+    parts.hash(&mut h);
+    h.finish()
+}
+
+/// Separa `archivo:línea: texto` (búsquedas, `grep`, `findstr`) y quita la numeración de `read_file`.
+fn split_location(line: &str) -> (Option<String>, &str) {
+    static R: OnceLock<Regex> = OnceLock::new();
+    let re = R.get_or_init(|| Regex::new(r"^\s*(?:\d+ \| ?|((?:[A-Za-z]:)?[^\s:|]+\.\w+):(?:\d+:)?)").unwrap());
+    match re.captures(line) {
+        Some(c) => (c.get(1).map(|m| file_name(m.as_str())), line[c[0].len()..].trim()),
+        None => (None, line.trim()),
+    }
+}
+
+/// Líneas que no informan de nada: avisos de búsqueda vacía y rótulos de la consola.
+fn is_filler(line: &str) -> bool {
+    line.is_empty()
+        || ["Sin coincidencias", "[LISTA INCOMPLETA", "[No se buscó", "Exit Code:", "STDOUT:", "STDERR:"].iter().any(|p| line.starts_with(p))
+}
 
 struct Call {
     sig: String,
@@ -262,17 +295,21 @@ struct Call {
 
 /// Huella de un resultado. Lo que tardó un comando cambia en cada ejecución y no es información nueva.
 fn result_hash(text: &str) -> u64 {
+    hash_of(&[&without_times(text)])
+}
+
+fn without_times(text: &str) -> std::borrow::Cow<'_, str> {
     static R: OnceLock<Regex> = OnceLock::new();
     let re = R.get_or_init(|| Regex::new(r"(?i)\b\d+(?:[.,]\d+)?\s?(?:ms|s|secs?|seconds|segundos)\b|\b\d{1,2}:\d{2}:\d{2}(?:[.,]\d+)?\b").unwrap());
-    let mut h = DefaultHasher::new();
-    re.replace_all(text, "#").hash(&mut h);
-    h.finish()
+    re.replace_all(text, "#")
 }
 
 /// Detector de bucles. No cuenta turnos ni opina sobre el ritmo del modelo: solo actúa cuando la misma
 /// acción ya dio el mismo resultado.
 /// - Bloquea la (`max_repeats`+1)-ésima llamada idéntica si las anteriores devolvieron lo mismo
 ///   (también en bucles alternados A-B-A-B).
+/// - Reconoce las consultas distintas que no enseñan nada nuevo (buscar lo mismo con otras palabras,
+///   releer): primero se lo dice al modelo y solo si insiste mucho da el bucle por demostrado.
 /// - Un cambio de archivos olvida las lecturas: releer después de editar es legítimo. No olvida las
 ///   ediciones ya aplicadas: escribir una y otra vez lo mismo también es un bucle.
 pub struct LoopGuard {
@@ -281,11 +318,26 @@ pub struct LoopGuard {
     max_repeats: usize,
     /// Peso de lo hecho desde la última novedad.
     stale: usize,
+    /// Líneas que este agente ya ha visto, vengan de la herramienta que vengan.
+    lines: HashSet<u64>,
+    /// Búsquedas sin nada nuevo y relecturas desde la última novedad.
+    searched: Vec<String>,
+    reread: Vec<String>,
+    nudges: usize,
 }
 
 impl LoopGuard {
     pub fn new(max_repeats: usize) -> Self {
-        Self { recent: VecDeque::with_capacity(WINDOW), seen: HashSet::new(), max_repeats: max_repeats.max(1), stale: 0 }
+        Self {
+            recent: VecDeque::with_capacity(WINDOW),
+            seen: HashSet::new(),
+            max_repeats: max_repeats.max(1),
+            stale: 0,
+            lines: HashSet::new(),
+            searched: Vec::new(),
+            reread: Vec::new(),
+            nudges: 0,
+        }
     }
 
     /// Registra una llamada y devuelve `Err(mensaje_correctivo)` si detecta un bucle.
@@ -316,16 +368,76 @@ impl LoopGuard {
             c.result = Some(hash);
             c.applied_edit = ok && crate::tools::is_edit_tool(tool_name);
         }
-        if self.seen.insert((sig, hash)) {
-            self.stale = 0;
+        let first_time = self.seen.insert((sig, hash));
+        let news = if is_lookup(tool_name) {
+            self.learn(tool_name, arguments, text)
         } else {
-            self.stale += 1;
+            // Una edición que no se aplicó no es un avance aunque cada intento sea distinto
+            first_time && (ok || !crate::tools::is_edit_tool(tool_name))
+        };
+        if news {
+            self.note_progress();
+            return;
         }
+        self.stale += 1;
+        let args: Value = serde_json::from_str(arguments).unwrap_or_default();
+        let (list, key) = if tool_name == "read_file" { (&mut self.reread, "path") } else { (&mut self.searched, "query") };
+        let what = [key, "pattern", "command"].iter().find_map(|k| args[*k].as_str()).unwrap_or("");
+        let what: String = what.chars().take(50).collect();
+        if !what.is_empty() && !list.contains(&what) {
+            list.push(what);
+        }
+    }
+
+    /// Guarda las líneas de una consulta; `true` si alguna no se había visto.
+    fn learn(&mut self, tool: &str, arguments: &str, text: &str) -> bool {
+        let args: Value = serde_json::from_str(arguments).unwrap_or_default();
+        let opened = args["path"].as_str().filter(|_| tool == "read_file").map(file_name);
+        // Abrir un archivo por primera vez es una novedad aunque repita el contenido de otro
+        let mut news = opened.as_ref().is_some_and(|f| self.lines.insert(hash_of(&["abierto", f])));
+        for raw in without_times(text).lines() {
+            let (found_in, line) = split_location(raw);
+            if is_filler(line) {
+                continue;
+            }
+            let anywhere = self.lines.insert(hash_of(&[line]));
+            news |= match opened.as_ref().or(found_in.as_ref()) {
+                Some(f) => self.lines.insert(hash_of(&[f, line])),
+                None => anywhere,
+            };
+        }
+        news
+    }
+
+    /// Aviso para el modelo cuando lleva varias consultas sin averiguar nada nuevo.
+    pub fn nudge(&mut self) -> Option<String> {
+        if self.stale / NUDGE_EVERY <= self.nudges {
+            return None;
+        }
+        self.nudges = self.stale / NUDGE_EVERY;
+        let list = |v: &[String]| v.iter().rev().take(6).map(|s| format!("«{}»", s)).collect::<Vec<_>>().join(", ");
+        let mut t = String::from("[SIN NOVEDADES]: tus últimas consultas no enseñaron nada que no hubieras visto ya.");
+        if !self.searched.is_empty() {
+            t.push_str(&format!(
+                " Buscaste {}. Si lo que buscas sigue sin aparecer, da por hecho que no está: dilo así en tu respuesta e indica dónde miraste.",
+                list(&self.searched)
+            ));
+        }
+        if !self.reread.is_empty() {
+            t.push_str(&format!(
+                " Volviste a leer {}. Si no te cabe todo a la vez, trabaja por partes: lee un archivo, escribe enseguida lo que salga de él y pasa al siguiente.",
+                list(&self.reread)
+            ));
+        }
+        t.push_str(" Si ya tienes lo necesario, termina.");
+        Some(t)
     }
 
     /// Hubo un avance que no pasa por `note_result` (un subagente terminó su encargo).
     pub fn note_progress(&mut self) {
-        self.stale = 0;
+        (self.stale, self.nudges) = (0, 0);
+        self.searched.clear();
+        self.reread.clear();
     }
 
     /// El agente sigue insistiendo sin obtener nada nuevo: seguir no va a cambiar el resultado.
@@ -425,6 +537,63 @@ mod tests {
         // Una novedad basta para seguir
         g.note_result("read_file", r#"{"path":"b"}"#, "otra cosa", true);
         assert!(!g.is_stuck());
+    }
+
+    #[test]
+    fn searching_the_same_thing_with_other_words_is_not_progress() {
+        let mut g = LoopGuard::new(2);
+        let mut run = |tool: &str, args: Value, text: &str| {
+            let a = args.to_string();
+            assert!(g.check_call(tool, &a).is_ok());
+            g.note_result(tool, &a, text, true);
+            (g.nudge(), g.is_stuck())
+        };
+        let q = |s: &str| serde_json::json!({ "query": s });
+        assert!(run("read_file", serde_json::json!({ "path": "src/config.js" }), "   1 | export const PUERTO = 8127;\n   2 | export const X = 1;").0.is_none());
+        // Sin resultados, o con líneas que ya leyó: no aprende nada
+        for (tool, args, text) in [
+            ("search_code", q("timeout"), "Sin coincidencias para 'timeout'"),
+            ("search_code", q("PUERTO"), "src/config.js:1: export const PUERTO = 8127;"),
+            ("search_code", q("espera"), "Sin coincidencias para 'espera'"),
+            ("shell_exec", serde_json::json!({ "command": "findstr /s PUERTO *" }), "Exit Code: 0\nSTDOUT:\nsrc\\config.js:export const PUERTO = 8127;\nSTDERR:"),
+            ("shell_exec", serde_json::json!({ "command": "findstr /s conn *" }), "Exit Code: 1\nSTDOUT:\n\nSTDERR:\n"),
+        ] {
+            assert_eq!(run(tool, args, text), (None, false));
+        }
+        let (nudge, stuck) = run("search_code", q("conexión"), "Sin coincidencias para 'conexión'");
+        let nudge = nudge.unwrap();
+        assert!(nudge.contains("«conexión», ") && nudge.contains("«timeout»") && !nudge.contains("Volviste") && !stuck);
+        // Encontrar algo nuevo lo pone todo a cero
+        assert_eq!(run("search_code", q("net"), "tests/a.js:2: net.connect(1)"), (None, false));
+        let mut n = 0;
+        while !run("search_code", q(&format!("otra {}", n)), "Sin coincidencias para 'x'").1 {
+            n += 1;
+            assert!(n < 30);
+        }
+        assert_eq!(n + 1, STUCK_AT);
+    }
+
+    #[test]
+    fn rereading_everything_again_and_again_gets_advice() {
+        let mut g = LoopGuard::new(2);
+        let mut advice = None;
+        for round in 0..2 {
+            for i in 0..8 {
+                let a = format!(r#"{{"path":"m{}.js"}}"#, i);
+                assert!(g.check_call("read_file", &a).is_ok());
+                g.note_result("read_file", &a, &format!("   1 | class M{} {{}}", i), true);
+                advice = advice.or(g.nudge());
+                assert!(round > 0 || advice.is_none());
+            }
+            g.note_compaction();
+        }
+        assert!(advice.unwrap().contains("trabaja por partes") && !g.is_stuck());
+        // Editar de verdad es avanzar; fallar la edición, no
+        let e = |s: &str| format!(r#"{{"path":"a","search":"{}"}}"#, s);
+        g.note_result("apply_diff", &e("a"), "[ERROR apply_diff]", false);
+        assert!(g.stale > 8);
+        g.note_result("apply_diff", &e("b"), "[OK]", true);
+        assert_eq!(g.stale, 0);
     }
 
     #[test]
