@@ -802,7 +802,13 @@ fn proven_facts(messages: &[ChatMessage]) -> Vec<String> {
                         Value::Array(a) => a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(", "),
                         other => other.as_str().unwrap_or("").to_string(),
                     };
-                    format!("copiado exacto de {}", from.chars().take(300).collect::<String>())
+                    let mut how = format!("copiado exacto de {}", from.chars().take(300).collect::<String>());
+                    // Lo que el programa ya comprobó no hay que volver a mirarlo a mano
+                    if let Some((_, rest)) = text.split_once("Comprobado por el programa: ") {
+                        let checked: String = rest.lines().next().unwrap_or("").chars().take(500).collect();
+                        how.push_str(&format!("; comprobado: {}", checked.trim()));
+                    }
+                    how
                 }
                 "apply_diff" => "editado".to_string(),
                 _ => "escrito".to_string(),
@@ -1371,7 +1377,7 @@ mod tests {
         };
         let j = |t: &str| serde_json::from_str::<Value>(t).unwrap();
         step(&mut msgs, "read_file", j(r#"{"path":"src/finanzas.js"}"#), "[ERROR leyendo src/finanzas.js]: no existe");
-        step(&mut msgs, "copy_code", j(r#"{"path":"todo.js","from":["mod/*.js"]}"#), "[OK] Copiado en todo.js");
+        step(&mut msgs, "copy_code", j(r#"{"path":"todo.js","from":["mod/*.js"]}"#), "[OK] Copiado en todo.js: 2. Comprobado por el programa: exporta A, B; importa de: nada.\n- otra nota");
         step(&mut msgs, "write_file", j(r#"{"path":"fallo.js","content":"x"}"#), "[ERROR escribiendo]");
         step(&mut msgs, "search_code", j(r#"{"query":"timeout"}"#), "Sin coincidencias para 'timeout'");
         step(&mut msgs, "search_code", j(r#"{"query":"conn"}"#), "Sin coincidencias para 'conn'");
@@ -1381,7 +1387,7 @@ mod tests {
             }
             compact_history_keeping(&mut msgs, 50);
             let memory = msgs[2].content.clone().unwrap();
-            assert_eq!(memory.matches("- HECHO: todo.js — copiado exacto de mod/*.js").count(), 1, "{}", memory);
+            assert_eq!(memory.matches("- HECHO: todo.js — copiado exacto de mod/*.js; comprobado: exporta A, B; importa de: nada.\n").count(), 1, "{}", memory);
             assert_eq!(memory.matches("- NO EXISTE: src/finanzas.js").count(), 1, "{}", memory);
             assert!(!memory.contains("HECHO: fallo.js"));
             assert_eq!(memory.matches("- SIN COINCIDENCIAS en el proyecto: timeout · conn\n").count(), 1, "{}", memory);
