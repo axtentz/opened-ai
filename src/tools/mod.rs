@@ -284,7 +284,7 @@ pub fn get_tools_schema(allowed_tools: &[String]) -> Vec<Value> {
                 "type": "function",
                 "function": {
                     "name": "search_code",
-                    "description": "Busca texto o patrón en archivos del repositorio, con filtros opcionales por subcarpeta y extensión/glob.",
+                    "description": "Busca texto o patrón en archivos del repositorio, con filtros opcionales por subcarpeta y extensión/glob. Da el total exacto de líneas que coinciden: úsalo para contar.",
                     "parameters": {
                         "type": "object",
                         "properties": {
@@ -983,11 +983,13 @@ pub(crate) fn absent_from_project(workspace: &Path, term: &str) -> bool {
 
 fn search_files(workspace: &Path, root: &Path, re: &Regex, glob: &str, query: &str) -> String {
     const MAX_MATCHES: usize = 50;
+    // Hasta aquí se cuentan de un vistazo; con más, el total lo pone el programa
+    const COUNTED_AT_A_GLANCE: usize = 5;
     const MAX_FILE_BYTES: u64 = 1_500_000;
     let mut matches = Vec::new();
     let mut too_big: Vec<String> = Vec::new();
-    let mut more = false;
-    'files: for path in walk_files(root, 25) {
+    let (mut total, mut files) = (0usize, 0usize);
+    for path in walk_files(root, 25) {
         let rel = sandbox::display_rel(workspace, &path);
         if !glob.is_empty() && !glob_matches(glob, &rel) {
             continue;
@@ -1001,11 +1003,12 @@ fn search_files(workspace: &Path, root: &Path, re: &Regex, glob: &str, query: &s
             continue;
         }
         let content = String::from_utf8_lossy(&bytes);
+        let before = total;
         for (idx, line) in content.lines().enumerate() {
             if re.is_match(line) {
+                total += 1;
                 if matches.len() >= MAX_MATCHES {
-                    more = true;
-                    break 'files;
+                    continue;
                 }
                 let t = line.trim();
                 let mut shown: String = t.chars().take(400).collect();
@@ -1015,9 +1018,13 @@ fn search_files(workspace: &Path, root: &Path, re: &Regex, glob: &str, query: &s
                 matches.push(format!("{}:{}: {}", rel, idx + 1, shown));
             }
         }
+        files += usize::from(total > before);
     }
     let mut out = if matches.is_empty() { format!("Sin coincidencias para '{}'", query) } else { matches.join("\n") };
-    if more {
+    if total > COUNTED_AT_A_GLANCE {
+        out.push_str(&format!("\n[TOTAL EXACTO: {} líneas coinciden, en {} archivo(s)]", total, files));
+    }
+    if total > MAX_MATCHES {
         out.push_str(&format!(
             "\n[LISTA INCOMPLETA: solo las primeras {} coincidencias; hay más. Acota con `subdir`, `glob` o un `query` más preciso]",
             MAX_MATCHES
@@ -1497,10 +1504,11 @@ mod tests {
         let ctx = ToolCtx { workspace: &ws, config: &cfg, agent: "explorer", allowed: &allowed };
         fs::write(ws.join("justo.txt"), "aguja\n".repeat(50)).unwrap();
         let out = execute_tool(&ctx, "search_code", r#"{"query":"aguja"}"#).await.text;
-        assert!(out.lines().count() == 50 && !out.contains("INCOMPLETA"), "{}", out);
+        assert!(out.lines().count() == 51 && out.contains("[TOTAL EXACTO: 50 líneas coinciden, en 1 archivo(s)]") && !out.contains("INCOMPLETA"), "{}", out);
         fs::write(ws.join("otro.txt"), "aguja\n").unwrap();
         let out = execute_tool(&ctx, "search_code", r#"{"query":"aguja"}"#).await.text;
-        assert!(out.lines().count() == 51 && out.contains("LISTA INCOMPLETA"), "{}", out);
+        assert!(out.lines().count() == 52 && out.contains("LISTA INCOMPLETA"), "{}", out);
+        assert!(out.contains("[TOTAL EXACTO: 51 líneas coinciden, en 2 archivo(s)]"), "{}", out);
         fs::write(ws.join("enorme.log"), "x".repeat(1_600_000)).unwrap();
         let out = execute_tool(&ctx, "search_code", r#"{"query":"nada_de_esto"}"#).await.text;
         assert!(out.contains("Sin coincidencias") && out.contains("enorme.log"), "{}", out);

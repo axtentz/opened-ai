@@ -299,7 +299,7 @@ fn split_location(line: &str) -> (Option<String>, &str) {
 /// Líneas que no informan de nada: avisos de búsqueda vacía y rótulos de la consola.
 fn is_filler(line: &str) -> bool {
     line.is_empty()
-        || ["Sin coincidencias", "[LISTA INCOMPLETA", "[No se buscó", "Exit Code:", "STDOUT:", "STDERR:"].iter().any(|p| line.starts_with(p))
+        || ["Sin coincidencias", "[TOTAL EXACTO", "[LISTA INCOMPLETA", "[No se buscó", "Exit Code:", "STDOUT:", "STDERR:"].iter().any(|p| line.starts_with(p))
 }
 
 struct Call {
