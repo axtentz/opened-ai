@@ -995,7 +995,8 @@ async fn existing_code_is_joined_without_the_model_reading_or_rewriting_it() {
         a.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
         sse_tool_call("copy_code", a)
     };
-    let script = vec![copy(json!({})), copy(json!({ "on_conflict": "rename" })), sse_text("Hecho.")];
+    let lost = sse_tool_call("copy_code", json!({ "path": "todo.js", "from": ["mod/tres.js"] }));
+    let script = vec![copy(json!({})), copy(json!({ "on_conflict": "rename" })), copy(json!({})), lost, sse_text("Hecho.")];
     let (url, mock) = start_mock(script).await;
     let mut cfg = config(&url, CODER);
     cfg.autonomy = "direct".into();
@@ -1006,6 +1007,8 @@ async fn existing_code_is_joined_without_the_model_reading_or_rewriting_it() {
     let last_tool = |i: usize| reqs[i]["messages"].as_array().unwrap().iter().rev().find(|m| m["role"] == "tool").unwrap()["content"].as_str().unwrap().to_string();
     assert!(last_tool(1).starts_with("[CHOQUE DE NOMBRES]") && last_tool(1).contains("`BASE`"), "{}", last_tool(1));
     assert!(last_tool(2).starts_with("[OK] Copiado"), "{}", last_tool(2));
+    assert!(last_tool(3).contains("ya tenía todo"), "{}", last_tool(3));
+    assert!(last_tool(4).contains("hay: dos.js, uno.js"), "{}", last_tool(4));
     let text = std::fs::read_to_string(ws.join("todo.js")).unwrap();
     assert_eq!(text, "const BASE_DOS = 7;\n\nexport const dos = () => BASE_DOS;\n\nconst BASE_UNO = 3;\n\nexport const uno = () => BASE_UNO;\n");
     let _ = std::fs::remove_dir_all(&ws);

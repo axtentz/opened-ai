@@ -1100,6 +1100,15 @@ pub fn copy_sources(workspace: &Path, args: &Value) -> Result<Vec<(String, copy_
     Ok(out)
 }
 
+/// `const BASE` → `BASE`: algunos modelos escriben la declaración en vez del nombre.
+fn bare_name(s: &str) -> String {
+    let mut words: Vec<&str> = s.split_whitespace().collect();
+    while words.len() > 1 && matches!(words[0], "export" | "pub" | "async" | "const" | "let" | "var" | "class" | "function" | "def" | "fn" | "struct" | "enum" | "type") {
+        words.remove(0);
+    }
+    words.join(" ")
+}
+
 async fn copy_code_tool(ctx: &ToolCtx<'_>, args: &Value) -> ToolOutput {
     let Some(p_str) = args["path"].as_str() else {
         return ToolOutput::err("[ERROR]: Falta el parámetro 'path'");
@@ -1127,6 +1136,15 @@ async fn copy_code_tool(ctx: &ToolCtx<'_>, args: &Value) -> ToolOutput {
                 total += t.content.len();
                 sources.push(copy_code::Source { path, label, content: t.content, pick })
             }
+            Err(_) if !path.exists() => {
+                let ext = path.extension();
+                let mut near: Vec<String> = path.parent().and_then(|d| std::fs::read_dir(d).ok()).into_iter().flatten().flatten()
+                    .filter(|f| f.path().extension() == ext).map(|f| f.file_name().to_string_lossy().into_owned()).collect();
+                near.sort();
+                near.truncate(40);
+                let near = if near.is_empty() { "ninguno parecido".to_string() } else { near.join(", ") };
+                return ToolOutput::err(format!("[ERROR copy_code]: {} no existe; no se escribió nada. En esa carpeta hay: {}. Con un patrón (\"carpeta/*.js\") no hace falta nombrarlos.", label, near));
+            }
             Err(e) => return ToolOutput::err(format!("[ERROR leyendo {}]: {}; no se escribió nada.", label, e)),
         }
     }
@@ -1135,7 +1153,7 @@ async fn copy_code_tool(ctx: &ToolCtx<'_>, args: &Value) -> ToolOutput {
     }
     let mut renames = Vec::new();
     for r in string_list(&args["rename"]) {
-        let parsed = r.split_once('#').and_then(|(f, n)| n.split_once('=').map(|(a, b)| (f.trim().replace('\\', "/"), a.trim().to_string(), b.trim().to_string())));
+        let parsed = r.split_once('#').and_then(|(f, n)| n.split_once('=').map(|(a, b)| (f.trim().replace('\\', "/"), bare_name(a), bare_name(b))));
         match parsed.filter(|(_, a, b)| !a.is_empty() && !b.is_empty() && b.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$')) {
             Some(x) => renames.push(x),
             None => return ToolOutput::err(format!("[ERROR copy_code]: `rename` no entiende «{}»; usa «archivo#Nombre=NombreNuevo». No se escribió nada.", r)),
@@ -1158,6 +1176,9 @@ async fn copy_code_tool(ctx: &ToolCtx<'_>, args: &Value) -> ToolOutput {
         Ok(m) => m,
         Err(e) => return ToolOutput::err(e),
     };
+    if original.as_ref().is_some_and(|o| o.content == merged.text) {
+        return ToolOutput::ok(format!("[OK] {} ya tenía todo lo que pides copiar ({} líneas); no se cambió nada. Esa parte está hecha.", dest.display(), merged.text.lines().count()));
+    }
     if let Err(e) = sandbox::enforce(sandbox::classify_write(), ctx.approval("copy_code", &rel)).await {
         return ToolOutput::err(e);
     }

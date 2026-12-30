@@ -14,6 +14,7 @@ use crate::tools::{compact_log_output, get_tools_schema, is_edit_tool, proc, wit
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -750,6 +751,65 @@ pub(crate) fn slim_written_files(messages: &mut [ChatMessage]) -> bool {
     changed
 }
 
+const DONE_LINE: &str = "- HECHO: ";
+const ABSENT_LINE: &str = "- NO EXISTE: ";
+
+/// Lo que ya está en el disco y lo que se comprobó que no existe, sacado de los resultados y no de lo que
+/// el modelo recuerde. Sin esto, tras un resumen se repite trabajo terminado o se niega haberlo hecho.
+fn proven_facts(messages: &[ChatMessage]) -> Vec<String> {
+    const MAX: usize = 12;
+    let mut calls: HashMap<&str, (&str, Value)> = HashMap::new();
+    let (mut done, mut absent): (Vec<(String, String)>, Vec<String>) = (Vec::new(), Vec::new());
+    let mut note_done = |absent: &mut Vec<String>, path: String, how: String| {
+        absent.retain(|p| *p != path);
+        done.retain(|(p, _)| *p != path);
+        done.push((path, how));
+    };
+    for m in messages {
+        for tc in m.tool_calls.iter().flatten() {
+            let args = serde_json::from_str(&tc.function.arguments).unwrap_or_default();
+            calls.insert(&tc.id, (&tc.function.name, args));
+        }
+        let Some(text) = m.content.as_deref() else { continue };
+        if m.role == "user" && !is_user_request(m) {
+            for l in text.lines() {
+                if let Some((p, how)) = l.strip_prefix(DONE_LINE).and_then(|l| l.split_once(" — ")) {
+                    note_done(&mut absent, p.to_string(), how.to_string());
+                } else if let Some(p) = l.strip_prefix(ABSENT_LINE).filter(|p| !absent.iter().any(|a| a == p)) {
+                    absent.push(p.to_string());
+                }
+            }
+        }
+        let Some((tool, args)) = m.tool_call_id.as_deref().filter(|_| m.role == "tool").and_then(|id| calls.get(id)) else { continue };
+        let Some(path) = args["path"].as_str().map(|p| p.replace('\\', "/")) else { continue };
+        if *tool == "read_file" {
+            absent.retain(|p| *p != path);
+            if text.starts_with("[ERROR leyendo") {
+                absent.push(path);
+            }
+        } else if is_edit_tool(tool) && text.starts_with("[OK]") {
+            let mut how = match *tool {
+                "copy_code" => {
+                    let from = match &args["from"] {
+                        Value::Array(a) => a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(", "),
+                        other => other.as_str().unwrap_or("").to_string(),
+                    };
+                    format!("copiado exacto de {}", from.chars().take(300).collect::<String>())
+                }
+                "apply_diff" => "editado".to_string(),
+                _ => "escrito".to_string(),
+            };
+            if text.contains("SYNTAX ERROR") {
+                how.push_str("; quedó con un error de sintaxis");
+            }
+            note_done(&mut absent, path, how);
+        }
+    }
+    let done = done.iter().skip(done.len().saturating_sub(MAX)).map(|(p, how)| format!("{}{} — {}", DONE_LINE, p, how));
+    let absent = absent.iter().skip(absent.len().saturating_sub(MAX)).map(|p| format!("{}{}", ABSENT_LINE, p));
+    done.chain(absent).collect()
+}
+
 /// Compacta los mensajes intermedios de una sesión larga (subagente o TI Manager)
 /// preservando intactos:
 /// - `messages[0]`: System Prompt
@@ -848,6 +908,8 @@ pub(crate) fn compact_history_keeping(messages: &mut Vec<ChatMessage>, tail_toke
                     for line in text.lines() {
                         if line.starts_with(REQUEST_LINE) {
                             request_lines.push(line.to_string());
+                        } else if line.starts_with(DONE_LINE) || line.starts_with(ABSENT_LINE) {
+                            continue;
                         } else if line.starts_with("- ") || line.starts_with("  ↳ ") {
                             ledger_lines.push(line.chars().take(max_chars + 60).collect());
                         }
@@ -867,6 +929,11 @@ pub(crate) fn compact_history_keeping(messages: &mut Vec<ChatMessage>, tail_toke
     if request_lines.len() > MAX_REQUEST_LINES {
         let drop_n = request_lines.len() - MAX_REQUEST_LINES;
         request_lines.drain(..drop_n);
+    }
+    let facts = proven_facts(messages.get(1..end_compact_idx).unwrap_or_default());
+    if !facts.is_empty() {
+        request_lines.push("Comprobado por el programa (lo HECHO está en el disco: no lo repitas ni digas que falta; revísalo o sigue con lo que quede):".into());
+        request_lines.extend(facts);
     }
     request_lines.append(&mut ledger_lines);
 
@@ -1274,5 +1341,41 @@ mod tests {
             2400
         );
         assert_eq!(effective_max_report_chars(Some(6000), "error[E0599]"), 6000);
+    }
+
+    #[test]
+    fn finished_files_and_missing_ones_survive_every_summary() {
+        let mut msgs = vec![ChatMessage::system("s"), ChatMessage::user("une los módulos en todo.js")];
+        let mut n = 0;
+        let mut step = |msgs: &mut Vec<ChatMessage>, tool: &str, args: Value, result: &str| {
+            n += 1;
+            let id = format!("c{}", n);
+            let call: crate::core::client::ToolCall =
+                serde_json::from_value(serde_json::json!({ "id": id, "type": "function", "function": { "name": tool, "arguments": args.to_string() } })).unwrap();
+            let mut m = ChatMessage::assistant("");
+            m.tool_calls = Some(vec![call]);
+            msgs.push(m);
+            msgs.push(ChatMessage::tool_result(&id, tool, result.to_string()));
+        };
+        let j = |t: &str| serde_json::from_str::<Value>(t).unwrap();
+        step(&mut msgs, "read_file", j(r#"{"path":"src/finanzas.js"}"#), "[ERROR leyendo src/finanzas.js]: no existe");
+        step(&mut msgs, "copy_code", j(r#"{"path":"todo.js","from":["mod/*.js"]}"#), "[OK] Copiado en todo.js");
+        step(&mut msgs, "write_file", j(r#"{"path":"fallo.js","content":"x"}"#), "[ERROR escribiendo]");
+        for round in 0..4 {
+            for i in 0..30 {
+                step(&mut msgs, "read_file", serde_json::json!({ "path": format!("m{}-{}.js", round, i) }), "contenido");
+            }
+            compact_history_keeping(&mut msgs, 50);
+            let memory = msgs[2].content.clone().unwrap();
+            assert_eq!(memory.matches("- HECHO: todo.js — copiado exacto de mod/*.js").count(), 1, "{}", memory);
+            assert_eq!(memory.matches("- NO EXISTE: src/finanzas.js").count(), 1, "{}", memory);
+            assert!(!memory.contains("HECHO: fallo.js"));
+        }
+        step(&mut msgs, "write_file", j(r#"{"path":"src/finanzas.js","content":"x"}"#), "[OK] Archivo escrito");
+        step(&mut msgs, "read_file", j(r#"{"path":"a"}"#), "x");
+        step(&mut msgs, "read_file", j(r#"{"path":"b"}"#), "x");
+        compact_history_keeping(&mut msgs, 0);
+        let memory = msgs[2].content.clone().unwrap();
+        assert!(memory.contains("- HECHO: src/finanzas.js — escrito") && !memory.contains("NO EXISTE"), "{}", memory);
     }
 }

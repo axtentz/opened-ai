@@ -1092,9 +1092,12 @@ pub fn hint(workspace: &Path, text: &str) -> Option<String> {
     if from.is_empty() || !(several || dest.is_some()) {
         return None;
     }
-    let call = serde_json::json!({ "path": dest.unwrap_or_else(|| "ARCHIVO_NUEVO".into()), "from": from });
+    let mut call = serde_json::json!({ "path": dest.unwrap_or_else(|| "ARCHIVO_NUEVO".into()), "from": from });
+    if several {
+        call["on_conflict"] = "rename".into();
+    }
     Some(format!(
-        "[CONSEJO DEL PROGRAMA]: ese código ya existe. Para juntarlo, repartirlo o moverlo no lo leas, no lo encargues y no lo reescribas: llama a `copy_code` con {} (para una sola parte, \"archivo#Nombre\"). Lo copia exacto en segundos y te avisa si hay nombres repetidos. Después comprueba el resultado y ajusta lo que falte con `apply_diff`.",
+        "[CONSEJO DEL PROGRAMA]: ese código ya existe. Para juntarlo, repartirlo o moverlo no lo leas, no lo encargues y no lo reescribas: llama a `copy_code` con {} (para una sola parte, \"archivo#Nombre\"). Lo copia exacto en segundos y da un nombre propio a lo privado que choque. Después comprueba el resultado y ajusta lo que falte con `apply_diff`.",
         call
     ))
 }
@@ -1265,11 +1268,22 @@ pub fn merge(req: Request) -> Result<Merged, String> {
         parts.push(Part::new(unit, s.label.clone(), &s.pick, &mut out.notes)?);
     }
 
-    // 1. Nombres que eligió el modelo
+    // 0. Lo que ya se copió antes, aunque entonces se cambiaran sus nombres privados
     let mut known = 0;
-    for p in parts.iter_mut() {
+    let mut present = Vec::new();
+    for p in parts.iter_mut().filter(|p| dest.as_ref().is_some_and(|d| already_in(d, p))) {
+        present.push(p.label.clone());
+        known += req.renames.iter().filter(|(f, ..)| names_file(f, &p.label)).count();
+        p.picked.clear();
+    }
+    if !present.is_empty() {
+        out.notes.push(format!("Ya estaba completo en el destino y no se repitió: {}.", present.join(", ")));
+    }
+
+    // 1. Nombres que eligió el modelo
+    for p in parts.iter_mut().filter(|p| !p.picked.is_empty()) {
         let map: BTreeMap<String, String> =
-            req.renames.iter().filter(|(f, ..)| *f == p.label || p.label.ends_with(&format!("/{}", f))).map(|(_, a, b)| (a.clone(), b.clone())).collect();
+            req.renames.iter().filter(|(f, ..)| names_file(f, &p.label)).map(|(_, a, b)| (a.clone(), b.clone())).collect();
         known += map.len();
         if let Some(bad) = map.keys().find(|n| !p.items().any(|i| i.sort == Sort::Decl && i.names.contains(n))) {
             return Err(format!("[ERROR copy_code]: `rename` pide cambiar `{}`, que no se está copiando de {}; no se escribió nada.", bad, p.label));
@@ -1310,6 +1324,27 @@ pub fn merge(req: Request) -> Result<Merged, String> {
         return Err(explain(&rest, false));
     }
     assemble(&req, lang, dest, parts, out)
+}
+
+fn names_file(given: &str, label: &str) -> bool {
+    given == label || label.ends_with(&format!("/{}", given))
+}
+
+/// Todo lo que se pide de este archivo está ya en el destino, con sus nombres o con los que da el programa.
+fn already_in(dest: &Unit, p: &Part) -> bool {
+    let codes: HashSet<String> = dest.items.iter().map(|i| dest.code(i)).collect();
+    let names: HashSet<&String> = dest.items.iter().flat_map(|i| &i.names).collect();
+    let stem = p.unit.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let own = p.items().filter(|i| i.sort == Sort::Decl && !i.exported);
+    let map: BTreeMap<String, String> = own
+        .flat_map(|i| i.names.iter().map(|n| (n.clone(), new_name(p.unit.lang, n, i.is_class, &stem))))
+        .filter(|(_, new)| names.contains(new))
+        .collect();
+    let all_there = |u: &Unit| {
+        let mut wanted = p.picked.iter().map(|k| &u.items[*k]).filter(|i| i.sort == Sort::Decl).peekable();
+        wanted.peek().is_some() && wanted.all(|i| codes.contains(&u.code(i)))
+    };
+    all_there(&p.unit) || (!map.is_empty() && p.unit.rename(&p.picked, &map).is_ok_and(|u| all_there(&u)))
 }
 
 fn apply(p: &mut Part, map: &BTreeMap<String, String>, notes: &mut Vec<String>) -> Result<(), String> {
@@ -1659,6 +1694,12 @@ mod tests {
         // Repetir la copia no duplica nada; añadir otro archivo respeta lo que ya había
         let again = run("todo.js", Some(&m.text), &files, true, &[]).unwrap();
         assert_eq!(again.text.matches("class Pedidos").count(), 1, "{}", again.text);
+        assert_eq!((again.text.as_str(), again.copied), (m.text.as_str(), 0));
+        // Uno solo de los ya copiados, sin pedir nada o con otro nombre: tampoco se duplica
+        for renames in [&[][..], &[("clientes.js", "Clientes", "Otra")][..]] {
+            let one = run("todo.js", Some(&m.text), &files[1..], false, renames).unwrap();
+            assert!(one.text == m.text && one.notes[0].contains("Ya estaba completo"), "{:?}", one.notes);
+        }
         let one = run("todo.js", None, &files[..1], false, &[]).unwrap();
         assert_eq!(one.text, A);
         let two = run("todo.js", Some(&one.text), &files[1..], true, &[]).unwrap();
@@ -1776,9 +1817,9 @@ mod tests {
         }
         let call = |t: &str| hint(&d, t).map(|h| h[h.find('{').unwrap()..=h.find('}').unwrap()].to_string());
         for (text, want) in [
-            ("Une las clases de src/modulos/ en un solo archivo, src/todo.js, que no importe nada de src/modulos/.", Some(r#"{"from":["src/modulos/*.js"],"path":"src/todo.js"}"#)),
-            ("Crea src/todo.js que exporte las 8 clases de src/modulos/a.js y `src/modulos/b.js`", Some(r#"{"from":["src/modulos/a.js","src/modulos/b.js"],"path":"src/todo.js"}"#)),
-            ("merge util.py and otro.py into all.py", Some(r#"{"from":["util.py","otro.py"],"path":"all.py"}"#)),
+            ("Une las clases de src/modulos/ en un solo archivo, src/todo.js, que no importe nada de src/modulos/.", Some(r#"{"from":["src/modulos/*.js"],"on_conflict":"rename","path":"src/todo.js"}"#)),
+            ("Crea src/todo.js que exporte las 8 clases de src/modulos/a.js y `src/modulos/b.js`", Some(r#"{"from":["src/modulos/a.js","src/modulos/b.js"],"on_conflict":"rename","path":"src/todo.js"}"#)),
+            ("merge util.py and otro.py into all.py", Some(r#"{"from":["util.py","otro.py"],"on_conflict":"rename","path":"all.py"}"#)),
             ("Extrae la clase Menu de src/app.js a src/menu.js", Some(r#"{"from":["src/app.js"],"path":"src/menu.js"}"#)),
             ("Mueve el botón a la derecha en src/app.js", None),
             ("Corrige el fallo de src/modulos/a.js y de src/modulos/b.js", None),
