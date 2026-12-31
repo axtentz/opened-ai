@@ -52,6 +52,9 @@ pub struct WebConfig {
     /// `false` = con SearXNG configurado, si falla no se envía la consulta a buscadores públicos.
     #[serde(default = "d_true")]
     pub public_fallback: bool,
+    /// Abrir con el navegador instalado las páginas que solo tienen texto al ejecutar su JavaScript.
+    #[serde(default = "d_true")]
+    pub render_js: bool,
 }
 
 fn d_autonomy() -> String {
@@ -64,7 +67,7 @@ fn d_web_results() -> usize {
 
 impl Default for WebConfig {
     fn default() -> Self {
-        Self { searxng_url: String::new(), language: String::new(), max_results: d_web_results(), public_fallback: true }
+        Self { searxng_url: String::new(), language: String::new(), max_results: d_web_results(), public_fallback: true, render_js: true }
     }
 }
 

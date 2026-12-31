@@ -876,7 +876,7 @@ async fn execute_prompt_turn(
             json!({ "query": q, "max_chars": 4500 })
         };
         tui_hud::set_activity("🌐 Ejecutando /rag...");
-        let out = tool_web_rag(&args, &config.permissions.allowed_private_hosts, &config.web).await;
+        let out = tool_web_rag(&args, &config.permissions.allowed_private_hosts, &config.web, &config.vision.browser_path).await;
         restore_hud_idle(&ctx.mode);
         tui_hud::push_card("🌐", "WEB RAG", q, &out);
         return;

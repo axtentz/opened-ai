@@ -9,6 +9,7 @@ pub mod page_check;
 pub mod proc;
 pub mod static_server;
 pub mod vision_cdp;
+mod web_fetch;
 pub mod web_rag;
 
 use crate::config::HarnessConfig;
@@ -803,7 +804,7 @@ pub async fn execute_tool(ctx: &ToolCtx<'_>, tool_name: &str, raw_args: &str) ->
             ToolOutput::from_text(load_skill_body(ctx.workspace, skill_name))
         }
         "web_rag" => ToolOutput::from_text(
-            web_rag::tool_web_rag(&args, &ctx.config.permissions.allowed_private_hosts, &ctx.config.web).await,
+            web_rag::tool_web_rag(&args, &ctx.config.permissions.allowed_private_hosts, &ctx.config.web, &ctx.config.vision.browser_path).await,
         ),
         "vision_inspect" => {
             let extra = ctx.extra_read();

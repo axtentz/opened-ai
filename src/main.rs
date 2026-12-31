@@ -364,7 +364,7 @@ async fn main() -> Result<()> {
             } else {
                 json!({ "query": query_or_url, "max_chars": 4000 })
             };
-            println!("{}", tool_web_rag(&args, &config.permissions.allowed_private_hosts, &config.web).await);
+            println!("{}", tool_web_rag(&args, &config.permissions.allowed_private_hosts, &config.web, &config.vision.browser_path).await);
         }
         Commands::Vision { target, viewport, prompt } => {
             let mut args = json!({ "target": target, "viewport": viewport });

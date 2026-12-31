@@ -9,6 +9,7 @@
 
 use crate::config::ViewportSpec;
 use crate::tools::proc;
+use crate::tools::web_fetch::{self, Fetched, Fetcher};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use serde_json::{json, Value};
@@ -112,6 +113,175 @@ pub async fn inspect_page(
     };
     b.close().await;
     result
+}
+
+/// Sin red propia: lo que no conteste `oai` (WebSocket, WebRTC, workers…) muere en un proxy que no existe.
+const OFFLINE_FLAGS: &[&str] = &[
+    "--proxy-server=http://127.0.0.1:1",
+    "--proxy-bypass-list=<-loopback>",
+    "--host-resolver-rules=MAP * ~NOTFOUND",
+    "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+];
+const RENDER_TIMEOUT: Duration = Duration::from_secs(30);
+/// A partir de aquí se entrega lo que haya.
+const RENDER_ENOUGH: Duration = Duration::from_secs(15);
+const MAX_REQUESTS: usize = 200;
+const MAX_RESOURCE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_PAGE_BYTES: usize = 25 * 1024 * 1024;
+
+const TEXT_LENGTH_JS: &str = "document.body ? document.body.innerText.trim().length : 0";
+/// HTML final sin lo que no es texto. El contenido de los componentes web no sale en `outerHTML`: se añade.
+const FINAL_HTML_JS: &str = r#"(() => {
+  const flat = (root) => root.querySelectorAll('*').forEach((e) => {
+    if (!e.shadowRoot) return;
+    flat(e.shadowRoot);
+    try { const d = document.createElement('div'); d.innerHTML = e.shadowRoot.innerHTML; e.prepend(d); } catch (_) {}
+  });
+  flat(document);
+  document.querySelectorAll('script,style,svg,noscript,template,link').forEach((e) => e.remove());
+  return { url: location.href, html: document.documentElement.outerHTML.slice(0, 3000000) };
+})()"#;
+
+/// Abre una página ya descargada, ejecuta su JavaScript y devuelve su dirección y su HTML final.
+pub async fn render_page(browser: &Path, base_flags: &[&str], page: Fetched, net: Fetcher) -> Result<(String, String), String> {
+    let flags: Vec<&str> = base_flags.iter().chain(OFFLINE_FLAGS).copied().collect();
+    let mut b = Launched::start(browser, &flags)?;
+    let result = match tokio::time::timeout(RENDER_TIMEOUT, rendered(&mut b, page, std::sync::Arc::new(net))).await {
+        Ok(r) => r,
+        Err(_) => Err(format!("no terminó en {} s", RENDER_TIMEOUT.as_secs())),
+    };
+    b.close().await;
+    result
+}
+
+async fn rendered(b: &mut Launched, page: Fetched, net: std::sync::Arc<Fetcher>) -> Result<(String, String), String> {
+    let mut cdp = b.connect().await?;
+    cdp.call("Fetch.enable", json!({ "patterns": [{ "urlPattern": "*" }] })).await?;
+    let _ = cdp.call("Browser.setDownloadBehavior", json!({ "behavior": "deny" })).await;
+    cdp.events.clear();
+    let origin = page.url.origin().ascii_serialization();
+    cdp.send("Page.navigate", json!({ "url": page.url.as_str() })).await?;
+    let (mut first, mut main_frame) = (Some(page), Value::Null);
+    let mut jobs = tokio::task::JoinSet::new();
+    let (mut requests, mut bytes, mut loaded, mut length) = (0, 0, false, 0);
+    let (start, mut changed) = (Instant::now(), Instant::now());
+    let mut tick = tokio::time::interval(Duration::from_millis(250));
+    // Consultas a la página: no se espera su respuesta, porque ella puede estar esperando una descarga
+    let (mut measuring, mut finishing) = (None, None);
+    loop {
+        for ev in std::mem::take(&mut cdp.events) {
+            let p = &ev["params"];
+            match ev["method"].as_str().unwrap_or("") {
+                "Page.loadEventFired" => loaded = true,
+                "Page.javascriptDialogOpening" => cdp.send("Page.handleJavaScriptDialog", json!({ "accept": false })).await?,
+                "Fetch.requestPaused" => {
+                    let id = p["requestId"].clone();
+                    if main_frame.is_null() {
+                        main_frame = p["frameId"].clone();
+                    }
+                    match answer_for(p, p["frameId"] == main_frame) {
+                        // La página ya está descargada: no se pide dos veces
+                        Answer::Fetch if first.is_some() => cdp.fulfill(id, first.take().unwrap()).await?,
+                        Answer::Fetch if requests < MAX_REQUESTS && bytes < MAX_PAGE_BYTES => {
+                            requests += 1;
+                            let (net, req, origin) = (net.clone(), p["request"].clone(), origin.clone());
+                            jobs.spawn(async move { (id, fetch_for_page(&net, &req, &origin).await) });
+                        }
+                        Answer::Empty => {
+                            let body = json!({ "requestId": id, "responseCode": 200, "responseHeaders": [{ "name": "content-type", "value": "text/css" }] });
+                            cdp.send("Fetch.fulfillRequest", body).await?
+                        }
+                        _ => cdp.refuse(id).await?,
+                    }
+                }
+                _ => {}
+            }
+        }
+        tokio::select! {
+            raw = cdp.ws.recv_text() => {
+                let msg: Value = serde_json::from_str(&raw?).map_err(|e| format!("JSON CDP inválido: {}", e))?;
+                let id = msg["id"].as_u64();
+                let value = &msg["result"]["result"]["value"];
+                if id.is_some() && id == finishing {
+                    return Ok((value["url"].as_str().unwrap_or("").to_string(), value["html"].as_str().ok_or("no entregó su contenido")?.to_string()));
+                }
+                if id.is_some() && id == measuring {
+                    measuring = None;
+                    let now = value.as_u64().unwrap_or(0);
+                    if now != length {
+                        (length, changed) = (now, Instant::now());
+                    }
+                }
+                cdp.push_event(msg);
+            }
+            Some(Ok((id, got))) = jobs.join_next(), if !jobs.is_empty() => match got {
+                Ok(f) => {
+                    bytes += f.body.len();
+                    cdp.fulfill(id, f).await?;
+                }
+                Err(_) => cdp.refuse(id).await?,
+            },
+            _ = tick.tick(), if finishing.is_none() => {
+                // Con peticiones en marcha se espera más: pueden traer el texto, o no acabar nunca
+                let patience = match (jobs.is_empty(), length) {
+                    (_, 0) => 5000,
+                    (true, _) => 700,
+                    (false, _) => 4000,
+                };
+                if loaded && changed.elapsed() >= Duration::from_millis(patience) || start.elapsed() > RENDER_ENOUGH {
+                    cdp.send("Runtime.evaluate", json!({ "expression": FINAL_HTML_JS, "returnByValue": true })).await?;
+                    finishing = Some(cdp.next_id);
+                } else if measuring.is_none() {
+                    cdp.send("Runtime.evaluate", json!({ "expression": TEXT_LENGTH_JS, "returnByValue": true })).await?;
+                    measuring = Some(cdp.next_id);
+                }
+            }
+        }
+    }
+}
+
+enum Answer {
+    Fetch,
+    Empty,
+    Refuse,
+}
+
+/// Solo se descarga lo que puede traer texto. Nada que escriba en el servidor, salvo las consultas POST.
+fn answer_for(paused: &Value, in_main_frame: bool) -> Answer {
+    let method = paused["request"]["method"].as_str().unwrap_or("");
+    match (paused["resourceType"].as_str().unwrap_or(""), method) {
+        ("Document", "GET") if in_main_frame => Answer::Fetch,
+        ("Script", "GET") | ("XHR" | "Fetch", "GET" | "HEAD" | "POST") | (_, "OPTIONS") => Answer::Fetch,
+        // Hay aplicaciones que no arrancan hasta que carga su hoja de estilo
+        ("Stylesheet", _) => Answer::Empty,
+        _ => Answer::Refuse,
+    }
+}
+
+async fn fetch_for_page(net: &Fetcher, req: &Value, origin: &str) -> Result<Fetched, String> {
+    use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ORIGIN};
+    let mut headers = HeaderMap::new();
+    for (k, v) in req["headers"].as_object().into_iter().flatten() {
+        let k = k.to_lowercase();
+        let ours = matches!(k.as_str(), "host" | "content-length" | "connection" | "accept-encoding" | "cookie" | "user-agent") || k.starts_with("sec-");
+        if let (false, Ok(name), Ok(value)) = (ours, HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_str(v.as_str().unwrap_or(""))) {
+            headers.insert(name, value);
+        }
+    }
+    let url = req["url"].as_str().unwrap_or("");
+    if !url.starts_with(&format!("{}/", origin)) && !headers.contains_key(ORIGIN) {
+        headers.extend(HeaderValue::from_str(origin).ok().map(|v| (ORIGIN, v)));
+    }
+    let body = match req["postDataEntries"].as_array() {
+        Some(parts) => Some(parts.iter().filter_map(|p| BASE64.decode(p["bytes"].as_str()?).ok()).flatten().collect()),
+        None => req["postData"].as_str().map(|s| s.as_bytes().to_vec()),
+    };
+    let method = req["method"].as_str().unwrap_or("GET").parse().map_err(|_| "método inválido".to_string())?;
+    let f = web_fetch::read_body(net.open(method, url, headers, body).await?, MAX_RESOURCE_BYTES).await?;
+    if f.truncated {
+        return Err("archivo demasiado grande".into());
+    }
+    Ok(f)
 }
 
 /// Resultado de abrir y usar una página sin ningún modelo de por medio.
@@ -740,12 +910,31 @@ impl Cdp {
         }
     }
 
-    async fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+    /// Envía una orden sin esperar su resultado.
+    async fn send(&mut self, method: &str, params: Value) -> Result<(), String> {
         self.next_id += 1;
+        self.ws.send_text(&json!({ "id": self.next_id, "method": method, "params": params }).to_string()).await
+    }
+
+    /// Contesta una petición de la página con lo que descargó `oai`.
+    async fn fulfill(&mut self, request: Value, f: Fetched) -> Result<(), String> {
+        let headers: Vec<Value> = f
+            .headers
+            .iter()
+            .filter(|(k, _)| k.as_str() == "content-type" || k.as_str().starts_with("access-control-"))
+            .filter_map(|(k, v)| Some(json!({ "name": k.as_str(), "value": v.to_str().ok()? })))
+            .collect();
+        let body = json!({ "requestId": request, "responseCode": f.status.as_u16(), "responseHeaders": headers, "body": BASE64.encode(&f.body) });
+        self.send("Fetch.fulfillRequest", body).await
+    }
+
+    async fn refuse(&mut self, request: Value) -> Result<(), String> {
+        self.send("Fetch.failRequest", json!({ "requestId": request, "errorReason": "BlockedByClient" })).await
+    }
+
+    async fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        self.send(method, params).await?;
         let id = self.next_id;
-        self.ws
-            .send_text(&json!({ "id": id, "method": method, "params": params }).to_string())
-            .await?;
         loop {
             let raw = self.ws.recv_text().await?;
             let msg: Value = serde_json::from_str(&raw).map_err(|e| format!("JSON CDP inválido: {}", e))?;

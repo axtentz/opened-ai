@@ -299,7 +299,7 @@ async fn handle_tool_call(shared: &Arc<Shared>, tool: &str, args: &Value, progre
             let fallback_model = cfg.agents.get("frontend_inspector").map(|a| a.model.as_str());
             tool_result(tool_vision_inspect(args, ws, &cfg.server, &cfg.vision, fallback_model, Some(&extra)).await)
         }
-        "oai_web_rag" | "lh_web_rag" => tool_result(tool_web_rag(args, &cfg.permissions.allowed_private_hosts, &cfg.web).await),
+        "oai_web_rag" | "lh_web_rag" => tool_result(tool_web_rag(args, &cfg.permissions.allowed_private_hosts, &cfg.web, &cfg.vision.browser_path).await),
         "oai_catalog" | "lh_catalog" => {
             let mut out = String::from("Agentes:\n");
             let mut names: Vec<&String> = cfg.agents.keys().collect();
