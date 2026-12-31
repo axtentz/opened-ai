@@ -535,7 +535,7 @@ pub fn get_tools_schema(allowed_tools: &[String]) -> Vec<Value> {
 pub async fn execute_tool(ctx: &ToolCtx<'_>, tool_name: &str, raw_args: &str) -> ToolOutput {
     if !ctx.allowed.iter().any(|t| t == tool_name) {
         return ToolOutput::err(format!(
-            "[ERROR]: `{}` no está permitida para `{}`. Herramientas disponibles: {}.",
+            "[ERROR]: `{}` no está permitida para `{}`. Herramientas disponibles: {}. Para terminar no hace falta ninguna: escribe tu respuesta como texto.",
             tool_name,
             ctx.agent,
             ctx.allowed.join(", ")

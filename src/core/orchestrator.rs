@@ -4,7 +4,7 @@ use crate::core::autonomy;
 use crate::core::checkpoint::create_git_checkpoint;
 use crate::core::client::{sanitize_tool_calls_for_storage, ChatMessage, LlamaClient, SlotOutcome};
 use crate::core::events::{self, AgentEvent};
-use crate::core::loop_guard::{extract_tolerant_tool_calls, malformed_tool_call_hint, MAX_MALFORMED_TOOL_RETRIES};
+use crate::core::loop_guard::{closing_answer, extract_tolerant_tool_calls, malformed_tool_call_hint, MAX_MALFORMED_TOOL_RETRIES};
 use crate::core::runtime::{estimate_tokens, AgentRunner, LlmParams};
 use crate::core::sandbox;
 use crate::core::source_gate::SourceGate;
@@ -643,7 +643,7 @@ pub async fn run_orchestrator_with_session(
         let turn_tag = if unlimited { format!("{}", step) } else { format!("{}/{}", step, mgr_cfg.max_iterations) };
         tui_hud::set_activity(format!("👔 Pensando • Turno {}", turn_tag));
 
-        let resp = runner.call_llm(&mut session.messages, &params).await?;
+        let mut resp = runner.call_llm(&mut session.messages, &params).await?;
         manager_prompt_tokens = resp.prompt_tokens + resp.completion_tokens;
         if resp.tokens_per_sec > 0.0 {
             speed_samples.push(resp.tokens_per_sec);
@@ -653,11 +653,15 @@ pub async fn run_orchestrator_with_session(
             tui_hud::push_thinking(0, &format!("TI Manager t{}", step), &resp.reasoning);
         }
 
-        let tool_calls = if closing.is_some() {
-            Vec::new()
-        } else {
-            extract_tolerant_tool_calls(&resp.content, &resp.tool_calls, &allowed)
-        };
+        let mut tool_calls = extract_tolerant_tool_calls(&resp.content, &resp.tool_calls, &allowed);
+        if let Some(answer) = closing_answer(&resp.content, &tool_calls, &allowed) {
+            resp.content = answer;
+            resp.tool_calls.clear();
+            tool_calls.clear();
+        }
+        if closing.is_some() {
+            tool_calls.clear();
+        }
 
         if tool_calls.is_empty() {
             if resp.finish_reason == "length" && continuations < MAX_LENGTH_CONTINUATIONS {

@@ -4,7 +4,7 @@ use crate::core::autonomy;
 use crate::core::checkpoint::{create_git_checkpoint, files_altered_since, get_git_diff_summary};
 use crate::core::client::{is_user_request, sanitize_tool_calls_for_storage, ChatMessage, LlamaClient};
 use crate::core::events::{self, AgentEvent};
-use crate::core::loop_guard::{extract_tolerant_tool_calls, malformed_tool_call_hint, MAX_MALFORMED_TOOL_RETRIES};
+use crate::core::loop_guard::{closing_answer, extract_tolerant_tool_calls, malformed_tool_call_hint, MAX_MALFORMED_TOOL_RETRIES};
 use crate::core::runtime::{AgentRunner, LlmParams, estimate_tokens};
 use crate::core::source_gate::SourceGate;
 use crate::interfaces::tui_hud;
@@ -316,7 +316,7 @@ pub async fn run_subagent_with_sources(
             "🤖 @{} (Paso {}) • {}",
             agent_name, step, agent_cfg.model
         ));
-        let resp = runner.call_llm(&mut messages, &params).await?;
+        let mut resp = runner.call_llm(&mut messages, &params).await?;
         total_tokens = resp.prompt_tokens + resp.completion_tokens;
         last_content = resp.content.clone();
         if resp.tokens_per_sec > 0.0 {
@@ -327,7 +327,12 @@ pub async fn run_subagent_with_sources(
             tui_hud::push_thinking(1, agent_name, &resp.reasoning);
         }
 
-        let tool_calls = extract_tolerant_tool_calls(&resp.content, &resp.tool_calls, &allowed);
+        let mut tool_calls = extract_tolerant_tool_calls(&resp.content, &resp.tool_calls, &allowed);
+        if let Some(answer) = closing_answer(&resp.content, &tool_calls, &allowed) {
+            resp.content = answer;
+            resp.tool_calls.clear();
+            tool_calls.clear();
+        }
 
         if tool_calls.is_empty() {
             // Respuesta cortada por max_tokens → pedir continuación una vez

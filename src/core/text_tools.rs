@@ -104,8 +104,8 @@ pub fn as_text(messages: Vec<ChatMessage>, tools: &[Value], style: Style) -> Vec
 pub fn first_call(content: &str, tools: &[Value]) -> Option<(String, ToolCall)> {
     let known = |name: &str| tools.iter().any(|t| t["function"]["name"] == name);
     if let Some((before, rest)) = content.split_once("<function=") {
-        let one = rest.find("</function>").map(|end| format!("<function={}</function>", &rest[..end]));
-        let call = one.and_then(|t| extract_tolerant_tool_calls(&t, &[], &[]).into_iter().next());
+        let one = rest.find("</function>").map_or(rest.len(), |end| end + "</function>".len());
+        let call = extract_tolerant_tool_calls(&format!("<function={}", &rest[..one]), &[], &[]).into_iter().next();
         if let Some(call) = call.filter(|c| known(&c.function.name)) {
             return Some((before.trim().to_string(), call));
         }

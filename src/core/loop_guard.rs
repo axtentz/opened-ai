@@ -15,11 +15,39 @@ fn re_code_fence() -> &'static Regex {
 }
 fn re_xml_function() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
-    R.get_or_init(|| Regex::new(r"(?s)<function=([A-Za-z0-9_\-]+)>(.*?)</function>").unwrap())
+    R.get_or_init(|| Regex::new(r"(?s)<function=([A-Za-z0-9_\-]+)>(.*?)(</function>|\z)").unwrap())
 }
 fn re_xml_param() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
-    R.get_or_init(|| Regex::new(r"(?s)<parameter=([A-Za-z0-9_\-]+)>\n?(.*?)\n?</parameter>").unwrap())
+    R.get_or_init(|| Regex::new(r"(?s)<parameter=([A-Za-z0-9_\-]+)>\n?(.*?)\n?(</parameter>|\z)").unwrap())
+}
+
+/// Parámetros de una llamada con etiquetas. `closed`: llegó su `</function>`, así que un último parámetro sin
+/// cerrar está completo. `None` si algo quedó a medias o sin reconocer: ejecutarla sería inventar el resto.
+fn xml_params(body: &str, closed: bool) -> Option<Vec<(String, String)>> {
+    let (mut found, mut end) = (Vec::new(), 0);
+    for p in re_xml_param().captures_iter(body) {
+        let whole = p.get(0)?;
+        if !body[end..whole.start()].trim().is_empty() || (p[3].is_empty() && !closed) {
+            return None;
+        }
+        end = whole.end();
+        found.push((p[1].to_string(), p[2].to_string()));
+    }
+    body[end..].trim().is_empty().then_some(found)
+}
+
+/// Nombres con los que se enseña a algunos agentes a entregar su respuesta. Aquí basta con escribirla.
+const CLOSING_CALLS: &[&str] = &["finish", "submit", "final_answer", "attempt_completion", "complete_task", "task_complete", "task_done"];
+
+/// Si el modelo «llama» a una herramienta para terminar, el texto que quería entregar.
+pub fn closing_answer(content: &str, calls: &[ToolCall], allowed: &[String]) -> Option<String> {
+    let call = calls.first().map(|c| &c.function).filter(|f| CLOSING_CALLS.contains(&f.name.as_str()) && !allowed.contains(&f.name))?;
+    let args: Value = serde_json::from_str(&call.arguments).unwrap_or_default();
+    let given = args.as_object().into_iter().flatten().filter_map(|(_, v)| v.as_str()).max_by_key(|t| t.len()).unwrap_or("").trim();
+    let said = content.split("<function=").next().unwrap_or("").trim();
+    let answer = if given.len() * 2 >= said.len() { given } else { said };
+    (!answer.is_empty()).then(|| answer.to_string())
 }
 
 /// Parser tolerante para modelos locales que no emiten `tool_calls` nativos.
@@ -64,15 +92,15 @@ pub fn extract_tolerant_tool_calls(
     for cap in re_xml_function().captures_iter(content) {
         let name = cap[1].to_string();
         let mut args = Map::new();
-        for p in re_xml_param().captures_iter(&cap[2]) {
-            let raw = p[2].to_string();
+        let Some(params) = xml_params(&cap[2], !cap[3].is_empty()) else { continue };
+        for (key, raw) in params {
             // El texto se respeta tal cual: el contenido de un `package.json` no es un objeto de argumentos
-            let val = (!crate::tools::args::is_text_param(&name, &p[1]))
+            let val = (!crate::tools::args::is_text_param(&name, &key))
                 .then_some(&raw)
                 .and_then(|r| serde_json::from_str::<Value>(r).ok())
                 .filter(|v| v.is_number() || v.is_boolean() || v.is_array() || v.is_object())
                 .unwrap_or(Value::String(raw));
-            args.insert(p[1].to_string(), val);
+            args.insert(key, val);
         }
         extracted.push(ToolCall {
             id: next_call_id(),
@@ -757,6 +785,31 @@ mod tests {
         assert!(malformed_tool_call_hint("Listo: corregí el bug en main.go.", &allowed).is_none());
         // Un JSON de ejemplo con un `name` que no es tool tampoco
         assert!(malformed_tool_call_hint(r#"Ejemplo: {"name": "Juan"}"#, &allowed).is_none());
+    }
+
+    #[test]
+    fn a_call_with_tags_is_read_whole_or_not_at_all() {
+        let read = |t: &str| extract_tolerant_tool_calls(t, &[], &[]).into_iter().next().map(|c| c.function.arguments);
+        let want = Some(r#"{"command":"ls | sort"}"#.to_string());
+        assert_eq!(read("<function=shell_exec>\n<parameter=command>ls | sort</parameter>\n</function>"), want);
+        assert_eq!(read("<function=shell_exec>\n<parameter=command>ls | sort\n</function>"), want, "falta cerrar el parámetro");
+        assert_eq!(read("<function=shell_exec>\n<parameter=command>ls | sort</parameter>\n"), want, "falta cerrar la función");
+        assert_eq!(read("<function=list_files>"), Some("{}".into()));
+        // Cortada o en otro formato: antes se ejecutaba vacía y se perdía lo escrito
+        for bad in ["<function=write_file>\n<parameter=path>a.js</parameter>\n<parameter=content>x", "<function=shell_exec>\n<command>ls</command>\n</function>", "<function=shell_exec>\nls\n</function>"] {
+            assert!(read(bad).is_none(), "{bad}");
+            assert!(malformed_tool_call_hint(bad, &[]).is_some());
+        }
+    }
+
+    #[test]
+    fn a_call_to_finish_is_the_answer() {
+        let allowed = vec!["read_file".to_string()];
+        let ask = |t: &str| closing_answer(t, &extract_tolerant_tool_calls(t, &[], &allowed), &allowed);
+        assert_eq!(ask("Listo.\n<function=finish>\n<parameter=response>Son 31 errores en total.</parameter>\n</function>").as_deref(), Some("Son 31 errores en total."));
+        assert_eq!(ask("Son 31 errores y la zona es norte.\n<function=submit>\n</function>").as_deref(), Some("Son 31 errores y la zona es norte."));
+        assert!(ask("<function=finish>\n</function>").is_none());
+        assert!(ask("<function=read_file>\n<parameter=path>a</parameter>\n</function>").is_none());
     }
 
     #[test]
