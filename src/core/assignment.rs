@@ -106,7 +106,7 @@ impl Assignment {
             match text.filter(|t| !t.is_empty() && t.len() <= room) {
                 Some(t) => {
                     room -= t.len();
-                    body.push_str(&format!("--- {} (completo) ---\n{}\n", rel, t.trim_end()));
+                    body.push_str(&format!("--- {}{}\n{}\n", rel, GIVEN_WHOLE, t.trim_end()));
                     included.push(file.clone());
                 }
                 None => others.push(rel),
@@ -123,6 +123,9 @@ impl Assignment {
         (out, included)
     }
 }
+
+/// Final de la línea que encabeza un archivo entregado entero con el encargo.
+pub(crate) const GIVEN_WHOLE: &str = " (completo) ---";
 
 /// Conversación de un subagente, guardada al terminar.
 #[derive(Serialize, Deserialize)]

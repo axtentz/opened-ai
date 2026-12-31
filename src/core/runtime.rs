@@ -3,6 +3,7 @@
 //! - recuperación ante `ContextOverflow`,
 //! - despacho de herramientas con validación de argumentos, loop guard, HUD y eventos.
 
+use crate::core::assignment::{relative, GIVEN_WHOLE};
 use crate::core::autonomy;
 use crate::config::HarnessConfig;
 use crate::core::client::{drop_past_reasoning, parse_valid_tool_args, ChatMessage, ChatRequest, ContextOverflow, LlamaClient, LlmResponse, ToolCall};
@@ -112,6 +113,42 @@ fn quoted_lines(answer: &str, read: &str, path: &str) -> Vec<String> {
     lines
 }
 
+/// Archivos cuyo texto completo tiene el modelo delante. Cuenta las líneas que siguen en el historial:
+/// lo resumido, lo recortado y lo leído a medias no vale para reescribir un archivo entero.
+fn files_in_view(messages: &[ChatMessage], workspace: &Path) -> HashSet<PathBuf> {
+    let mut paths: HashMap<&str, PathBuf> = HashMap::new();
+    let mut seen: HashMap<PathBuf, (usize, HashSet<usize>)> = HashMap::new();
+    let mut whole: HashSet<PathBuf> = HashSet::new();
+    for m in messages {
+        for tc in m.tool_calls.iter().flatten().filter(|t| t.function.name == "read_file") {
+            paths.extend(tool_file(workspace, &tc.function.arguments).map(|f| (tc.id.as_str(), f)));
+        }
+        let Some(text) = m.content.as_deref() else { continue };
+        if m.role == "user" {
+            let given = text.lines().filter_map(|l| l.strip_prefix("--- ")?.strip_suffix(GIVEN_WHOLE));
+            whole.extend(given.filter_map(|p| workspace.join(p).canonicalize().ok()));
+        }
+        let Some(file) = m.tool_call_id.as_deref().filter(|_| m.role == "tool").and_then(|id| paths.get(id)) else { continue };
+        let Some((head, body)) = text.strip_prefix("Archivo: ").and_then(|t| t.split_once('\n')) else { continue };
+        let Some(total) = head.rsplit(' ').next().and_then(|n| n.trim_end_matches(')').parse::<usize>().ok()) else { continue };
+        let mut lines: Vec<usize> = body.lines().filter_map(|l| l.split_once(" | ")?.0.trim().parse().ok()).collect();
+        if text.ends_with(OLD_CUT) {
+            // La última línea que queda está partida
+            lines.pop();
+        }
+        let entry = seen.entry(file.clone()).or_default();
+        if entry.0 != total {
+            *entry = (total, HashSet::new());
+        }
+        entry.1.extend(lines);
+    }
+    whole.extend(seen.into_iter().filter(|(_, (total, lines))| lines.len() >= *total).map(|(f, _)| f));
+    whole
+}
+
+/// Final de una salida antigua recortada.
+const OLD_CUT: &str = "… [salida antigua recortada]";
+
 /// Recorta salidas de herramientas antiguas (conserva las `keep_last` más recientes intactas).
 pub fn shrink_tool_outputs(messages: &mut [ChatMessage], keep_last: usize, max_chars: usize) -> bool {
     let tool_idx: Vec<usize> = messages
@@ -126,7 +163,7 @@ pub fn shrink_tool_outputs(messages: &mut [ChatMessage], keep_last: usize, max_c
         if let Some(c) = messages[i].content.as_mut() {
             if c.chars().count() > max_chars && !c.starts_with(NOTED) {
                 let head: String = c.chars().take(max_chars).collect();
-                *c = format!("{}… [salida antigua recortada]", head);
+                *c = format!("{}{}", head, OLD_CUT);
                 changed = true;
             }
         }
@@ -202,6 +239,12 @@ pub struct AgentRunner<'a> {
     blind_blocks: HashMap<PathBuf, usize>,
     /// Archivos grandes que ya se avisó de que iban a quedar en mucho menos.
     shrink_told: HashSet<PathBuf>,
+    /// Archivos que el modelo tenía enteros a la vista en su última respuesta.
+    in_view: Option<HashSet<PathBuf>>,
+    /// Los que escribió él mismo: reescribirlos es cosa suya.
+    authored: HashSet<PathBuf>,
+    /// Los que ya se le devolvieron antes de reemplazarlos. Se olvida al volver a leerlos.
+    returned: HashSet<PathBuf>,
 }
 
 const MAX_BLIND_BLOCKS: usize = 2;
@@ -237,6 +280,9 @@ impl<'a> AgentRunner<'a> {
             known_files: HashSet::new(),
             blind_blocks: HashMap::new(),
             shrink_told: HashSet::new(),
+            in_view: None,
+            authored: HashSet::new(),
+            returned: HashSet::new(),
             mcp: McpSession::default(),
         }
     }
@@ -410,6 +456,7 @@ impl<'a> AgentRunner<'a> {
             };
             match res {
                 Ok(r) => {
+                    self.in_view = Some(files_in_view(messages, self.workspace));
                     events::emit(AgentEvent::LlmCall {
                         agent: self.agent.clone(),
                         model: p.model.to_string(),
@@ -479,6 +526,10 @@ impl<'a> AgentRunner<'a> {
             tui_hud::push_notice(self.depth, true, &format!("⚠️ @{} iba a sobrescribir un archivo sin leerlo.", self.agent));
             return ToolOutput { text: msg, ok: false, mutated: false };
         }
+        if let Some(msg) = self.forgotten_rewrite(name, file.as_deref()) {
+            tui_hud::push_notice(self.depth, false, &format!("📄 @{} iba a reescribir de memoria un archivo; se le devuelve su texto actual.", self.agent));
+            return ToolOutput { text: msg, ok: false, mutated: false };
+        }
         if let Some(msg) = self.big_loss(name, file.as_deref(), &tc.function.arguments) {
             tui_hud::push_notice(self.depth, true, &format!("⚠️ @{} iba a reducir un archivo a menos de la mitad.", self.agent));
             return ToolOutput { text: msg, ok: false, mutated: false };
@@ -545,6 +596,13 @@ impl<'a> AgentRunner<'a> {
             }
             if let (Some(s), Some(f)) = (self.sources, &file) {
                 s.note_seen(f);
+            }
+            if let Some(f) = &file {
+                match name {
+                    "read_file" => self.returned.remove(f),
+                    "write_file" => self.authored.insert(f.clone()),
+                    _ => false,
+                };
             }
             self.known_files.extend(file);
         }
@@ -616,7 +674,7 @@ impl<'a> AgentRunner<'a> {
         known.sort();
         known.dedup();
         let from = crate::tools::copy_code::retyped(args["content"].as_str()?, &target, &known)?;
-        Some(from.iter().map(|f| format!("`{}`", crate::core::assignment::relative(self.workspace, f))).collect::<Vec<_>>().join(", "))
+        Some(from.iter().map(|f| format!("`{}`", relative(self.workspace, f))).collect::<Vec<_>>().join(", "))
     }
 
     /// Reescribir de memoria un archivo grande suele dejar fuera la mayor parte. Se avisa una vez por archivo.
@@ -633,6 +691,33 @@ impl<'a> AgentRunner<'a> {
             "[ERROR PÉRDIDA DE CONTENIDO]: el archivo tiene {} líneas y tu versión solo {}; no se escribió nada. Para corregir algo usa `apply_diff`, que conserva el resto. Si de verdad debe quedar así, repite la escritura.",
             old, new
         ))
+    }
+
+    /// El modelo leyó el archivo, pero su texto ya salió del contexto: lo que escriba saldrá de su memoria,
+    /// con datos inventados que nadie nota. Se le devuelve una vez; si insiste, se respeta.
+    fn forgotten_rewrite(&mut self, tool: &str, file: Option<&Path>) -> Option<String> {
+        const MAX_CHARS: usize = 12_000;
+        let file = file.filter(|f| tool == "write_file" && self.known_files.contains(*f))?;
+        if self.authored.contains(file) || self.returned.contains(file) || self.in_view.as_ref()?.contains(file) {
+            return None;
+        }
+        let text = crate::tools::fsutil::read_text(file).ok()?.content;
+        if text.trim().is_empty() {
+            return None;
+        }
+        self.returned.insert(file.to_path_buf());
+        // Con un aviso basta: el de pérdida de contenido diría lo mismo
+        self.shrink_told.insert(file.to_path_buf());
+        let name = relative(self.workspace, file);
+        let intro = format!("[AÚN NO SE ESCRIBIÓ NADA]: el texto completo de `{}` ya no está en tu contexto, y reescribirlo de memoria cambia datos sin que se note.", name);
+        Some(if text.len() > MAX_CHARS {
+            format!("{} Es largo ({} líneas): lee el tramo que vas a cambiar y usa `apply_diff`, que conserva el resto. Si aun así quieres reemplazarlo entero, repite la escritura.", intro, text.lines().count())
+        } else {
+            format!(
+                "{} Está así:\n--- {} ---\n{}\n--- fin ---\nVuelve a enviar `write_file` a partir de este texto: conserva sus nombres, valores y mensajes, salvo lo que la tarea pida cambiar. Si tu versión ya era correcta, repítela.",
+                intro, name, text.trim_end()
+            )
+        })
     }
 
     /// `write_file` reemplaza el archivo entero: si ya existe, el agente debe haberlo leído.
@@ -763,6 +848,39 @@ mod tests {
         edited.extend(step("1", "read_file", "d/1.md", body(1)));
         edited.extend(step("2", "write_file", "d/1.md", "[OK]".into()));
         assert!(reads_to_note(&edited).is_empty());
+    }
+
+    #[test]
+    fn only_what_is_still_whole_counts_as_in_view() {
+        let ws = std::env::temp_dir().join(format!("oai_vista_{}", std::process::id()));
+        std::fs::create_dir_all(&ws).unwrap();
+        for n in ["a.js", "b.js", "c.js"] {
+            std::fs::write(ws.join(n), "x\n").unwrap();
+        }
+        let f = |n: &str| ws.join(n).canonicalize().unwrap();
+        let body = |a: usize, b: usize| {
+            format!("Archivo: a.js (Mostrando líneas {a}..{b} de 90)\n") + &(a..=b).map(|l| format!("{l:4} | const v{l} = {l}; // valor de la línea\n")).collect::<String>()
+        };
+        let read = |id: &str, path: &str, out: String| {
+            let mut a = ChatMessage::assistant("");
+            a.tool_calls = Some(vec![crate::core::client::ToolCall {
+                id: id.into(),
+                call_type: "function".into(),
+                function: crate::core::client::FunctionCall { name: "read_file".into(), arguments: serde_json::json!({ "path": path }).to_string() },
+            }]);
+            [a, ChatMessage::tool_result(id, "read_file", out)]
+        };
+        let mut msgs = vec![ChatMessage::system("s"), ChatMessage::user("--- c.js (completo) ---\nx")];
+        msgs.extend(read("1", "a.js", body(1, 50)));
+        assert_eq!(files_in_view(&msgs, &ws), HashSet::from([f("c.js")]), "a medias no vale");
+        msgs.extend(read("2", "a.js", body(51, 90)));
+        msgs.extend(read("3", "b.js", body(1, 90)));
+        assert_eq!(files_in_view(&msgs, &ws), HashSet::from([f("a.js"), f("b.js"), f("c.js")]));
+        shrink_tool_outputs(&mut msgs, 1, 600);
+        assert_eq!(files_in_view(&msgs, &ws), HashSet::from([f("b.js"), f("c.js")]), "lo recortado ya no está");
+        compact_history_keeping(&mut msgs, 0);
+        assert!(!files_in_view(&msgs, &ws).contains(&f("a.js")));
+        let _ = std::fs::remove_dir_all(&ws);
     }
 
     #[test]

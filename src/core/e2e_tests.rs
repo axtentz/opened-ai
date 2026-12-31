@@ -1101,6 +1101,36 @@ async fn copying_most_of_a_folder_names_the_file_left_behind() {
 }
 
 #[tokio::test]
+async fn a_file_that_left_the_context_is_given_back_before_it_is_rewritten() {
+    let ws = tmp_ws("olvidado");
+    let names = ["a.js", "b.js", "c.js", "d.js", "e.js"];
+    for n in names {
+        let body: String = (1..=60).map(|l| format!("export const {}{l} = {}; // valor propio del módulo\n", &n[..1], l * 37)).collect();
+        std::fs::write(ws.join(n), body).unwrap();
+    }
+    let read = |p: &str| sse_tool_call("read_file", json!({ "path": p }));
+    let write = |p: &str, t: &str| sse_tool_call("write_file", json!({ "path": p, "content": t }));
+    let mut script: Vec<Reply> = names.iter().map(|n| read(n)).collect();
+    // e.js sigue a la vista; a.js ya no; nuevo.js no existía y lo escribió él
+    script.extend([write("e.js", "export const e = 1;\n"), write("a.js", "inventado\n"), write("a.js", "corregido\n"), write("nuevo.js", "1\n"), write("nuevo.js", "2\n"), sse_text("Hecho.")]);
+    let (url, mock) = start_mock(script).await;
+    let mut cfg = config(&url, CODER);
+    cfg.autonomy = "direct".into();
+    cfg.agents.get_mut("ti_manager").unwrap().max_iterations = 0;
+    cfg.context_budget.delegate_above_tokens = Some(0);
+    let client = LlamaClient::new(cfg.server.clone()).unwrap();
+    run_orchestrator(&client, &cfg, &ws, "migra los módulos").await.unwrap();
+    let reqs = mock.requests.lock().unwrap();
+    let last_tool = |i: usize| reqs[i]["messages"].as_array().unwrap().iter().rev().find(|m| m["role"] == "tool").unwrap()["content"].as_str().unwrap().to_string();
+    assert!(last_tool(6).starts_with("[OK]"), "lo que está a la vista se escribe sin más: {}", last_tool(6));
+    let back = last_tool(7);
+    assert!(back.starts_with("[AÚN NO SE ESCRIBIÓ NADA]") && back.contains("export const a60 = 2220;"), "{back}");
+    assert!((8..=10).all(|i| last_tool(i).starts_with("[OK]")), "si insiste, o si el archivo es suyo, se respeta");
+    assert_eq!(std::fs::read_to_string(ws.join("a.js")).unwrap(), "corregido\n");
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[tokio::test]
 async fn a_big_file_is_not_replaced_by_a_fragment_without_a_warning() {
     let ws = tmp_ws("perdida");
     let whole = (0..300).map(|i| format!("linea {}\n", i)).collect::<String>();
