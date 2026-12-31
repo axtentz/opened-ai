@@ -1,4 +1,4 @@
-param(
+﻿param(
     [string]$ServerHost = "",
     [switch]$ForceConfig,
     [switch]$NonInteractive,
