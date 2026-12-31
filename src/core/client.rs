@@ -275,8 +275,8 @@ pub struct LlamaClient {
     think_regex: Regex,
     n_ctx_cache: Mutex<HashMap<String, Option<usize>>>,
     reasoning_wire: Mutex<HashMap<String, ReasoningWire>>,
-    /// Modelos cuya plantilla descarta las herramientas: hay que explicárselas como texto.
-    text_tools: Mutex<HashMap<String, bool>>,
+    /// Modelos cuyas herramientas no puede llevar el servidor: hay que explicárselas como texto.
+    text_tools: Mutex<HashMap<String, Option<text_tools::Style>>>,
 }
 
 impl LlamaClient {
@@ -370,10 +370,10 @@ impl LlamaClient {
             drop_past_reasoning(&mut clean_messages);
         }
         let mut tools = req.tools.unwrap_or_default();
-        let as_text = !tools.is_empty() && self.template_drops_tools(req.model).await;
+        let as_text = if tools.is_empty() { None } else { self.text_style(req.model).await };
         let mut text_tools = Vec::new();
-        if as_text {
-            clean_messages = text_tools::as_text(clean_messages, &tools);
+        if let Some(style) = as_text {
+            clean_messages = text_tools::as_text(clean_messages, &tools, style);
             text_tools = std::mem::take(&mut tools);
         }
         let clean_messages = merge_consecutive_users(clean_messages);
@@ -421,7 +421,7 @@ impl LlamaClient {
             other => other,
         };
         let mut answer = answer?;
-        if as_text && answer.tool_calls.is_empty() {
+        if as_text.is_some() && answer.tool_calls.is_empty() {
             if let Some((before, call)) = text_tools::first_call(&answer.content, &text_tools) {
                 answer.content = before;
                 answer.tool_calls = vec![call];
@@ -431,15 +431,16 @@ impl LlamaClient {
         Ok(answer)
     }
 
-    /// `true` si el servidor deja ver el prompt y en él no aparecen las herramientas. Ante la duda, `false`.
-    async fn template_drops_tools(&self, model: &str) -> bool {
+    /// Cómo explicarle las herramientas como texto, si el servidor deja ver el prompt y se nota que no puede
+    /// llevarlas él. Ante la duda, `None`.
+    async fn text_style(&self, model: &str) -> Option<text_tools::Style> {
         if let Some(v) = self.text_tools.lock().unwrap().get(model) {
             return *v;
         }
         let shown = self.post_root_json("/apply-template", &text_tools::probe_request(model), Duration::from_secs(15)).await;
-        let drops = shown.is_ok_and(|v| v["prompt"].as_str().is_some_and(|p| !p.is_empty() && !p.contains(text_tools::PROBE)));
-        self.text_tools.lock().unwrap().insert(model.to_string(), drops);
-        drops
+        let style = shown.ok().and_then(|v| text_tools::style_for(v["prompt"].as_str()?));
+        self.text_tools.lock().unwrap().insert(model.to_string(), style);
+        style
     }
 
     fn wire_for(&self, model: &str) -> ReasoningWire {
