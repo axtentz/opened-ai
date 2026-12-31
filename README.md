@@ -459,6 +459,10 @@ src/
 └── tools/               # despachador, fsutil, proc, diagnostics, bg_process, web_rag, vision_cdp, mcp_client
 ```
 
+### Mejoras previstas
+
+- **`oai update`** (sin implementar): buscar versiones nuevas e instalarlas verificando su SHA-256, con aviso al iniciar e instalación automática opcional. Se compararán también alternativas como winget, Scoop o Homebrew. Mientras tanto, para actualizar: `git pull` y volver a ejecutar el instalador.
+
 ---
 
 ## Licencia
