@@ -261,6 +261,8 @@ struct OwnWork {
     refused: usize,
     refused_in: usize,
     told: bool,
+    /// Ya cambió o creó algún archivo.
+    wrote: bool,
     /// Lo que se rechazó y nadie ha leído todavía: si se olvida, el modelo rellena el hueco inventando.
     unread: Vec<String>,
     /// Quién puede leer y quién puede editar en esta configuración.
@@ -285,10 +287,17 @@ impl OwnWork {
             .filter_map(|(n, what)| n.map(|n| format!("{}: `{}`", what, n)))
             .collect();
         let limit = if who.is_empty() { usize::MAX } else { limit };
-        Self { used: 0, limit, refused: 0, refused_in: 0, told: false, unread: Vec::new(), advice: who.join("; ") }
+        Self { used: 0, limit, refused: 0, refused_in: 0, told: false, wrote: false, unread: Vec::new(), advice: who.join("; ") }
     }
 
     fn message(&self) -> String {
+        if !self.wrote {
+            // Quien solo ha leído suele buscar un dato: buscarlo o contestar cuesta menos que encargarlo
+            return format!(
+                "[TAREA LARGA]: llevas unos {} tokens leídos y este archivo aún no se abrió. Según lo que te falte: si ya puedes contestar, contesta; si es un dato o un recuento, `search_code` con un patrón más preciso da el total exacto sin leer; si ya lo buscaste y no aparece, responde que no consta en el proyecto; si hay que leer archivos enteros para crear, cambiar o resumir algo, encárgalo con `delegate_subagent` ({}). Si prefieres leerlo tú, repite la lectura.",
+                self.used, self.advice
+            );
+        }
         format!(
             "[TAREA LARGA]: ya leíste y escribiste unos {} tokens en esta petición. Encarga lo que falte con `delegate_subagent` ({}), una pieza por encargo y nombrando los archivos que necesita: el programa le pasa los que ya leíste. Si se trata de unir o mover código que ya existe, hazlo tú con `copy_code`: no necesita leerlo. Para un detalle, lee un rango corto de líneas. Si solo queda responder, responde.",
             self.used, self.advice
@@ -298,7 +307,8 @@ impl OwnWork {
     /// `Some(aviso)` si esta lectura debe hacerla otro. Un detalle corto siempre se permite.
     fn refuse_read(&mut self, workspace: &Path, step: usize, tool: &str, raw_args: &str) -> Option<String> {
         // Las lecturas de un mismo turno se piden a la vez: se tratan todas igual
-        let spent = self.refused >= MAX_READS_REFUSED && self.refused_in != step;
+        let most = if self.wrote { MAX_READS_REFUSED } else { 1 };
+        let spent = self.refused >= most && self.refused_in != step;
         if self.used < self.limit || spent || !matches!(tool, "read_file" | "web_rag") {
             return None;
         }
@@ -340,6 +350,7 @@ impl OwnWork {
     /// Suma lo hecho y devuelve el aviso la primera vez que se pasa del límite escribiendo.
     fn add(&mut self, tool: &str, raw_args: &str, output: &str) -> Option<String> {
         let wrote = is_edit_tool(tool);
+        self.wrote |= wrote;
         if tool == "copy_code" && output.starts_with("[OK]") {
             // Lo pesado ya está hecho sin leerlo: queda comprobar, y eso no es una tarea larga
             self.delegated();
@@ -862,7 +873,7 @@ pub async fn run_orchestrator_with_session(
             }
             // En la corrección final ya se sabe qué falla: no se manda a otro a mirarlo
             if let Some(msg) = own.refuse_read(workspace, step, tool_name, &tc.function.arguments).filter(|_| fix_rounds == 0) {
-                tui_hud::push_notice(0, false, "📐 Tarea larga: el resto se encarga a subagentes.");
+                tui_hud::push_notice(0, false, if own.wrote { "📐 Tarea larga: el resto se encarga a subagentes." } else { "📐 Ya se leyó mucho: se sugiere buscar, contestar o encargar el resto." });
                 session.messages.push(ChatMessage::tool_result(&tc.id, tool_name, msg));
                 continue;
             }

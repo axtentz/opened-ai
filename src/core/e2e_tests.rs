@@ -997,7 +997,7 @@ async fn a_refused_file_is_not_forgotten() {
     }
     std::fs::write(ws.join("corto.txt"), "detalle\n").unwrap();
     let read = |p: &str| sse_tool_call("read_file", json!({ "path": p }));
-    let script = vec![read("a.txt"), read("c.txt"), read("d.txt"), read("d.txt"), read("corto.txt"), read("c.txt"), read("corto.txt"), sse_text("Fin")];
+    let script = vec![read("a.txt"), read("c.txt"), read("d.txt"), read("corto.txt"), read("c.txt"), read("corto.txt"), sse_text("Fin")];
     let (url, mock) = start_mock(script).await;
     let mut cfg = config(&url, &format!("{}{}", EXPLORER, DEV));
     cfg.autonomy = "direct".into();
@@ -1007,12 +1007,13 @@ async fn a_refused_file_is_not_forgotten() {
     run_orchestrator(&client, &cfg, &ws, "resume los datos").await.unwrap();
     let reqs = mock.requests.lock().unwrap();
     let last_tool = |i: usize| reqs[i]["messages"].as_array().unwrap().iter().rev().find(|m| m["role"] == "tool").unwrap()["content"].as_str().unwrap().to_string();
-    assert!(last_tool(2).contains("TAREA LARGA") && last_tool(3).contains("TAREA LARGA"));
-    // Tras dos turnos cede, pero recuerda lo que falta hasta que se lee
-    let d = last_tool(4);
+    // A quien solo ha leído se le recuerda que puede buscar o contestar, y una sola vez
+    assert!(last_tool(2).contains("TAREA LARGA") && last_tool(2).contains("responde que no consta"));
+    // Después cede, pero recuerda lo que falta hasta que se lee
+    let d = last_tool(3);
     assert!(d.contains("d.txt linea") && d.contains("[SIN LEER]: c.txt."), "{}", &d[d.len() - 300..]);
-    assert!(last_tool(5).contains("[SIN LEER]: c.txt."));
-    assert!(last_tool(6).contains("c.txt linea") && !last_tool(6).contains("SIN LEER") && !last_tool(7).contains("SIN LEER"));
+    assert!(last_tool(4).contains("[SIN LEER]: c.txt."));
+    assert!(last_tool(5).contains("c.txt linea") && !last_tool(5).contains("SIN LEER") && !last_tool(6).contains("SIN LEER"));
     let _ = std::fs::remove_dir_all(&ws);
 }
 
