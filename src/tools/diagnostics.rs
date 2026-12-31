@@ -1,6 +1,8 @@
 use crate::tools::proc;
+use regex::Regex;
 use std::fs;
 use std::path::Path;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 const CHECK_TIMEOUT: Duration = Duration::from_secs(20);
@@ -57,7 +59,7 @@ pub async fn run_post_edit_diagnostics(workspace: &Path, file_path: &Path) -> St
                         break;
                     }
                     if out.code == Some(0) {
-                        return "✅ [Diagnóstico Post-Edición] Sintaxis Python verificada (`ast.parse` OK).".to_string();
+                        return "✅ [Diagnóstico Post-Edición] Sintaxis Python correcta (`ast.parse`); el código no se ha ejecutado.".to_string();
                     }
                     let tail: String = out
                         .stderr
@@ -100,7 +102,10 @@ pub async fn run_post_edit_diagnostics(workspace: &Path, file_path: &Path) -> St
                             msg
                         );
                     }
-                    return "✅ [Diagnóstico Post-Edición] Sintaxis JavaScript verificada (`node --check` OK).".to_string();
+                    return match wrong_module_style(workspace, file_path, &raw) {
+                        Some(w) => format!("⚠️ [Diagnóstico Post-Edición] Sintaxis JavaScript correcta, pero {}", w),
+                        None => "✅ [Diagnóstico Post-Edición] Sintaxis JavaScript correcta (`node --check`); el código no se ha ejecutado.".to_string(),
+                    };
                 }
             }
             // Sin Node solo queda el conteo, que una regex como `/\(/` puede engañar: aviso, no error
@@ -185,6 +190,32 @@ enum Lang {
     CLike,
     /// Como C pero `//` no es comentario (`url(https://…)`).
     Css,
+}
+
+/// CommonJS en un proyecto de módulos ES: pasa el control de sintaxis y falla al importarlo.
+fn wrong_module_style(workspace: &Path, file: &Path, src: &str) -> Option<String> {
+    static OLD: OnceLock<Regex> = OnceLock::new();
+    let is_module = match file.extension()?.to_str()? {
+        "mjs" => true,
+        "js" => {
+            // Manda el `package.json` más cercano, sin salir del proyecto
+            let root = workspace.canonicalize().unwrap_or_else(|_| workspace.to_path_buf());
+            let file = file.canonicalize().unwrap_or_else(|_| file.to_path_buf());
+            let nearest = file.ancestors().skip(1).take_while(|d| d.starts_with(&root)).find_map(|d| fs::read_to_string(d.join("package.json")).ok())?;
+            serde_json::from_str::<serde_json::Value>(&nearest).ok()?["type"] == "module"
+        }
+        _ => false,
+    };
+    // `typeof module` y `createRequire` son formas válidas de convivir con los dos sistemas
+    if !is_module || src.contains("typeof module") || src.contains("createRequire") {
+        return None;
+    }
+    let old = OLD.get_or_init(|| Regex::new(r"(?m)^\s*(module\.exports\b|exports\.\w+\s*=|(?:const|let|var)\s[^=\n]+=\s*require\()").unwrap());
+    let found = old.captures(src)?[1].trim().chars().take(60).collect::<String>();
+    Some(format!(
+        "este proyecto usa módulos ES y el archivo contiene `{}`, que ahí no funciona: fallará al importarlo o ejecutarlo. Usa `export` e `import`.",
+        found
+    ))
 }
 
 fn suspicious_delimiters(ext: &str, err: &str) -> String {
@@ -343,6 +374,26 @@ mod tests {
         let src = "fn x<'a>(s: &'a str) -> char {\n    let c = '{';\n    let n = '\\n';\n    'outer: loop { break 'outer; }\n    c\n}\n";
         assert_eq!(check_balanced_delimiters(src, Lang::Rust), None);
         assert!(check_balanced_delimiters("fn x() {", Lang::Rust).is_some());
+    }
+
+    #[test]
+    fn commonjs_in_an_es_module_project_is_pointed_out() {
+        let ws = std::env::temp_dir().join(format!("oai_modulos_{}", std::process::id()));
+        fs::create_dir_all(ws.join("src")).unwrap();
+        fs::create_dir_all(ws.join("viejo")).unwrap();
+        fs::write(ws.join("package.json"), r#"{"type":"module"}"#).unwrap();
+        fs::write(ws.join("viejo/package.json"), "{}").unwrap();
+        let check = |p: &str, src: &str| {
+            fs::write(ws.join(p), src).unwrap();
+            wrong_module_style(&ws, &ws.join(p), src)
+        };
+        assert!(check("src/a.js", "function f() {}\nmodule.exports = { f };\n").unwrap().contains("`module.exports`"));
+        assert!(check("src/a.js", "const fs = require('fs');\n").is_some());
+        assert!(check("src/a.js", "export const f = 1; // antes: module.exports = f\n").is_none());
+        assert!(check("src/a.js", "if (typeof module !== 'undefined')\n  module.exports = {};\n").is_none());
+        assert!(check("src/a.cjs", "module.exports = {};\n").is_none());
+        assert!(check("viejo/a.js", "module.exports = {};\n").is_none(), "manda el package.json más cercano");
+        let _ = fs::remove_dir_all(&ws);
     }
 
     #[test]
