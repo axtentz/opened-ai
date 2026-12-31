@@ -680,8 +680,20 @@ pub async fn execute_tool(ctx: &ToolCtx<'_>, tool_name: &str, raw_args: &str) ->
                 Ok(r) => r,
                 Err(e) => return ToolOutput::err(format!("[ERROR regex]: {}", e)),
             };
+            // Un patrón escrito sin activar `regex` no aparece tal cual, y «sin coincidencias» sería falso
+            let looks_like_pattern = !is_regex && [".*", ".+", "|", "^", "$", "\\", "["].iter().any(|p| q.contains(p));
+            let as_pattern = looks_like_pattern
+                .then(|| RegexBuilder::new(&q).case_insensitive(!case_sensitive).build().ok())
+                .flatten();
             let ws = ctx.workspace.to_path_buf();
-            let text = tokio::task::spawn_blocking(move || search_files(&ws, &root, &re, &glob, &q))
+            let text = tokio::task::spawn_blocking(move || {
+                let literal = search_files(&ws, &root, &re, &glob, &q);
+                let retry = as_pattern.filter(|_| literal.starts_with(NO_MATCHES)).map(|p| search_files(&ws, &root, &p, &glob, &q));
+                match retry.filter(|t| !t.starts_with(NO_MATCHES)) {
+                    Some(t) => format!("{}\n[Interpretado como expresión regular: el texto literal no aparece]", t),
+                    None => literal,
+                }
+            })
                 .await
                 .unwrap_or_else(|e| format!("[ERROR búsqueda]: {}", e));
             ToolOutput::from_text(text)
@@ -981,6 +993,8 @@ pub(crate) fn absent_from_project(workspace: &Path, term: &str) -> bool {
     !named && search_files(workspace, workspace, &re, "", term).trim() == format!("Sin coincidencias para '{}'", term)
 }
 
+const NO_MATCHES: &str = "Sin coincidencias para";
+
 fn search_files(workspace: &Path, root: &Path, re: &Regex, glob: &str, query: &str) -> String {
     const MAX_MATCHES: usize = 50;
     // Hasta aquí se cuentan de un vistazo; con más, el total lo pone el programa
@@ -1020,7 +1034,7 @@ fn search_files(workspace: &Path, root: &Path, re: &Regex, glob: &str, query: &s
         }
         files += usize::from(total > before);
     }
-    let mut out = if matches.is_empty() { format!("Sin coincidencias para '{}'", query) } else { matches.join("\n") };
+    let mut out = if matches.is_empty() { format!("{} '{}'", NO_MATCHES, query) } else { matches.join("\n") };
     if total > COUNTED_AT_A_GLANCE {
         out.push_str(&format!("\n[TOTAL EXACTO: {} líneas coinciden, en {} archivo(s)]", total, files));
     }
@@ -1068,7 +1082,7 @@ const MAX_PROJECT_MEMORY_CHARS: usize = 4000;
 
 /// Lo que se buscó en todo el proyecto sin encontrar ni una coincidencia.
 pub fn no_match(tool: &str, raw_args: &str, output: &str) -> Option<String> {
-    if tool != "search_code" || !output.starts_with("Sin coincidencias para") {
+    if tool != "search_code" || !output.starts_with(NO_MATCHES) {
         return None;
     }
     let args: Value = serde_json::from_str(raw_args).ok()?;
@@ -1613,6 +1627,11 @@ mod tests {
         assert!(!out.text.contains("gen/out.rs"), "{}", out.text);
         let out = execute_tool(&ctx, "search_code", r#"{"query":"fn (alpha|beta)","regex":true}"#).await;
         assert!(out.text.contains("src/lib.rs:2"), "{}", out.text);
+        // Un patrón sin `regex`: decir que no hay nada sería falso
+        let out = execute_tool(&ctx, "search_code", r#"{"query":"^fn .*eta"}"#).await;
+        assert!(out.text.contains("src/lib.rs:2") && out.text.contains("Interpretado como expresión regular"), "{}", out.text);
+        let out = execute_tool(&ctx, "search_code", r#"{"query":"^nada.*"}"#).await;
+        assert!(out.text.starts_with("Sin coincidencias para '^nada.*'"), "{}", out.text);
         let _ = fs::remove_dir_all(&ws);
     }
 
