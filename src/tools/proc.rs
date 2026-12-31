@@ -32,10 +32,15 @@ const NON_INTERACTIVE_ENV: &[(&str, &str)] = &[
     ("DEBIAN_FRONTEND", "noninteractive"),
 ];
 
+/// PowerShell 5.1 escribe en la página de códigos OEM, lee los archivos UTF-8 como ANSI («mÃ¡ximo») y se niega
+/// a descargar nada sin confirmación. Nada de esto cambia lo que hace el comando.
+const POWERSHELL_SETUP: &str = "[Console]::OutputEncoding=New-Object Text.UTF8Encoding $false;\
+    $PSDefaultParameterValues['Get-Content:Encoding']='UTF8';\
+    $PSDefaultParameterValues['Invoke-WebRequest:UseBasicParsing']=$true;";
+
 pub fn std_shell_command(cmd: &str) -> std::process::Command {
     let mut c = if cfg!(windows) {
-        // Sin esto PowerShell 5.1 escribe en la página de códigos OEM y se pierden los acentos
-        let utf8 = format!("[Console]::OutputEncoding=New-Object Text.UTF8Encoding $false;{}", cmd);
+        let utf8 = format!("{}{}", POWERSHELL_SETUP, cmd);
         let mut c = std::process::Command::new("powershell");
         c.args(["-NoProfile", "-NonInteractive", "-Command", &utf8]);
         c
@@ -255,6 +260,15 @@ mod tests {
         let o = run(shell_command(cmd), Duration::from_secs(60), 4096).await.unwrap();
         assert!(o.stdout.contains("listo"), "{:?}", o.stdout);
         assert_eq!(o.code, Some(0));
+    }
+
+    #[tokio::test]
+    async fn files_read_from_the_shell_keep_their_accents() {
+        let f = std::env::temp_dir().join(format!("oai_acentos_{}.md", std::process::id()));
+        std::fs::write(&f, "máximo 40 minutos ✓\n").unwrap();
+        let o = run(shell_command(&format!("cat '{}'", f.display())), Duration::from_secs(30), 4096).await.unwrap();
+        assert!(o.stdout.contains("máximo 40 minutos ✓"), "{:?}", o.stdout);
+        let _ = std::fs::remove_file(&f);
     }
 
     #[tokio::test]

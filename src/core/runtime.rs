@@ -512,7 +512,16 @@ impl<'a> AgentRunner<'a> {
             Ok(a) => fixed.function.arguments = a,
             Err(text) => return ToolOutput { text, ok: false, mutated: false },
         }
+        // Un archivo del proyecto no está en internet: se abre aquí y su nombre no sale del equipo
+        let local = (name == "web_rag" && self.allowed.iter().any(|t| t == "read_file"))
+            .then(|| project_file(self.workspace, &fixed.function.arguments))
+            .flatten();
+        if let Some(path) = &local {
+            fixed.function.name = "read_file".into();
+            fixed.function.arguments = serde_json::json!({ "path": path }).to_string();
+        }
         let tc = &fixed;
+        let name = tc.function.name.as_str();
         if let Some(msg) = self.sources.filter(|_| name != "copy_code").and_then(|s| s.check_write(name, &tc.function.arguments, &self.allowed, self.direct)) {
             tui_hud::push_notice(self.depth, true, &format!("⚠️ @{} debe leer la fuente citada antes de escribir.", self.agent));
             return ToolOutput { text: msg, ok: false, mutated: false };
@@ -613,6 +622,9 @@ impl<'a> AgentRunner<'a> {
             } else {
                 self.loop_guard.note_mutation();
             }
+        }
+        if let Some(path) = local {
+            out.text.push_str(&format!("\n\n[NOTA]: `{}` es un archivo del proyecto y se abrió con `read_file`; `web_rag` es solo para internet.", path));
         }
         if let Some(from) = retyped.filter(|_| out.ok && !self.told_to_copy) {
             self.told_to_copy = true;
@@ -761,6 +773,16 @@ fn partial_write(raw: &str) -> Option<(String, String)> {
     (text.lines().count() >= 5).then(|| (path, text + "\n"))
 }
 
+/// Archivo del proyecto que se pidió a `web_rag` por error, con su ruta relativa.
+fn project_file(workspace: &Path, raw_args: &str) -> Option<String> {
+    let args: Value = serde_json::from_str(raw_args).ok()?;
+    let asked = ["url", "query"].iter().find_map(|k| args[*k].as_str().map(str::trim).filter(|t| !t.is_empty()))?;
+    let path = asked.strip_prefix("file:///").or_else(|| asked.strip_prefix("file://")).unwrap_or(asked);
+    let root = workspace.canonicalize().ok()?;
+    let file = root.join(path).canonicalize().ok().filter(|f| f.is_file() && f.starts_with(&root))?;
+    Some(relative(workspace, &file))
+}
+
 /// Ruta canónica del argumento `path` (solo si el archivo existe).
 fn tool_file(workspace: &Path, raw_args: &str) -> Option<PathBuf> {
     let args: Value = serde_json::from_str(raw_args).ok()?;
@@ -848,6 +870,24 @@ mod tests {
         edited.extend(step("1", "read_file", "d/1.md", body(1)));
         edited.extend(step("2", "write_file", "d/1.md", "[OK]".into()));
         assert!(reads_to_note(&edited).is_empty());
+    }
+
+    #[test]
+    fn a_project_file_asked_to_the_web_is_recognised() {
+        let ws = std::env::temp_dir().join(format!("oai_local_{}", std::process::id()));
+        std::fs::create_dir_all(ws.join("docs")).unwrap();
+        std::fs::write(ws.join("docs/a.md"), "x").unwrap();
+        let ask = |k: &str, v: &str| project_file(&ws, &serde_json::json!({ k: v }).to_string());
+        let full = format!("file:///{}", ws.join("docs/a.md").to_string_lossy().trim_start_matches('/').replace('\\', "/"));
+        if cfg!(windows) {
+            assert_eq!(ask("url", &full).as_deref(), Some("docs/a.md"));
+        }
+        assert_eq!(ask("url", "docs/a.md").as_deref(), Some("docs/a.md"));
+        assert_eq!(ask("query", "docs/a.md").as_deref(), Some("docs/a.md"));
+        for no in ["https://example.com/docs/a.md", "docs", "no-existe.md", "cómo leer a.md", "../fuera.md"] {
+            assert!(ask("url", no).is_none(), "{no}");
+        }
+        let _ = std::fs::remove_dir_all(&ws);
     }
 
     #[test]

@@ -199,9 +199,9 @@ pub fn malformed_tool_call_hint(content: &str, allowed: &[String]) -> Option<Str
     let which = named_tool.map(|n| format!(" (`{}`)", n)).unwrap_or_default();
     Some(format!(
         "[ERROR FORMATO DE HERRAMIENTA]: Intentaste invocar una herramienta{} pero la llamada no es válida: \
-         JSON mal formado, comillas sin escapar o etiqueta incompleta. Vuelve a emitir SOLO esa llamada con el \
-         mecanismo nativo de tool calls y `arguments` como objeto JSON válido (comillas dobles; saltos de línea \
-         como \\n dentro de strings). Si ya terminaste, responde el resumen final sin bloques de herramienta.",
+         está incompleta o mal escrita. Vuelve a emitir SOLO esa llamada, entera y en el formato que se te indicó: \
+         si usa etiquetas, cierra cada `<parameter=…>` y la `<function=…>`; si es JSON, comillas dobles y saltos de \
+         línea como \\n. Si ya terminaste, responde el resumen final sin bloques de herramienta.",
         which
     ))
 }
