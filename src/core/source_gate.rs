@@ -69,7 +69,7 @@ fn re_asserts() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
     R.get_or_init(|| {
         Regex::new(
-            r"(?i)\b(document(a|ar|e|en|ación)?|expl[ií]ca\w*|explain|descr[ií]b\w*|c[oó]mo (se )?(usa|funciona|configura|activa)\w*|how (to use|does|do)|(añadi|agrega|implementa|incorpora|inclui)(mos|ste|eron|ron)|we added|ya (existe|tiene|hay|está))\b",
+            r"(?i)\b(document(a|ar|e|en|ación)?|expl[ií]ca\w*|explain|descr[ií]b\w*|c[oó]mo (se )?(usa|funciona|configura|activa)\w*|para qu[eé] sirven?|qu[eé] (hace|significa|valores|opciones)n?|how (to use|does|do)|what (does|is|values)|(añadi|agrega|implementa|incorpora|inclui)(mos|ste|eron|ron)|we added|ya (existe|tiene|hay|está))\b",
         )
         .unwrap()
     })
@@ -550,6 +550,8 @@ mod tests {
             ("En la versión 2.4 añadimos la exportación a Excel. Documenta cómo se usa.", true),
             ("Explica cómo funciona `cifrarNota` en docs/cifrado.md", true),
             ("Documenta la opción --simular de la consola", true),
+            ("¿Para qué sirve el parámetro `prioridad` y qué valores admite?", true),
+            ("¿Qué hace `exportar`?", false),
             // Existe
             ("Explica cómo se usa exportar con Postgres", false),
             ("Documenta en Markdown y en Español la consola", false),
