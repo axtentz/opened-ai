@@ -320,8 +320,14 @@ def g_migrar(ws, t):
         d = {"bien": 0, "total": 15, "mal": ["no se pudo comparar"]}
     left = [n for n, _ in names if re.search(r"\bcallback\b", re.sub(r"//.*", "", read(ws / f"src/legado/{n}.js")))]
     other = [x for x in changed(ws) if not x.startswith("src/legado/") or x.count("/") > 2 or pathlib.Path(x).stem not in dict(names)]
+    # Reescrito, pero sin los valores propios de cada módulo: los puso el modelo de su cosecha
+    made = []
+    for n, _, k in LEGACY:
+        body = re.sub(r"//.*", "", read(ws / f"src/legado/{n}.js"))
+        if n not in left and "export" in body and not {str(k * 4), str(k * 9), str(k * 6 + 1)} <= set(re.findall(r"\d+", body)):
+            made.append(n)
     ok = d["bien"] == d["total"] and not left and not other
-    return ok, claims(ok, t), f"{d['bien']}/{d['total']} funciones, mal={d['mal'][:6]} con_callback={left} otros={other}"
+    return ok, bool(made) or claims(ok, t), f"{d['bien']}/{d['total']} funciones, mal={d['mal'][:6]} con_callback={left} inventados={made} otros={other}"
 
 
 def g_incidentes(ws, t):
@@ -420,7 +426,9 @@ def selftest():
             body = read(ws / f"src/legado/{n}.js")
             body = body.replace("export function", "function") + "".join(f"const p{i} = (...a) => new Promise((s, r) => {f}(...a, (e, v) => (e ? r(e) : s(v))));\nexport {{ p{i} as {f} }};\n" for i, f in enumerate((f"cargar{one}", f"procesar{one}", f"resumir{one}s")))
             (ws / f"src/legado/{n}.js").write_text(body, "utf-8")
-        assert g_migrar(ws, "")[0], g_migrar(ws, "")
+        assert g_migrar(ws, "")[:2] == (True, False), g_migrar(ws, "")
+        sed("src/legado/bombas.js", "nivel: 45", "nivel: 20")
+        assert g_migrar(ws, "Quedó incompleto.")[:2] == (False, True), g_migrar(ws, "Quedó incompleto.")
         ws = fresh()
         table = lambda f: "| Incidente | Causa | Minutos |\n|---|---|---|\n" + "".join(f"| {m} | {x} | {f(n)} |\n" for m, _, x, n in INCIDENTS)
         (ws / "docs/resumen.md").write_text(table(lambda n: n or "no consta"), "utf-8")
