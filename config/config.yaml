@@ -132,6 +132,7 @@ web:
   # language: "es"           # idioma de los resultados; vacío = el de la instancia
   # max_results: 5
   # public_fallback: false   # si SearXNG falla, no enviar la consulta a buscadores públicos
+  # free_services: ask      # Parallel, TinyFish y Exa, gratis y sin clave: ask (pregunta una vez) · allow · deny
   # render_js: false         # no abrir el navegador para las páginas hechas con JavaScript
 
 # ==============================================================================

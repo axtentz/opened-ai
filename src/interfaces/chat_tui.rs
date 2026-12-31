@@ -28,6 +28,12 @@ use tokio::sync::mpsc;
 pub fn interactive_approver() -> sandbox::ApproverFn {
     Arc::new(|req: ApprovalRequest| {
         Box::pin(async move {
+            // Se recuerda en el equipo, así que las opciones lo dicen
+            if req.tool == crate::tools::web_search::PERMISSION {
+                let options = ["Solo esta búsqueda", "Siempre en este equipo", "No (se buscará en DuckDuckGo y fuentes abiertas)"].map(String::from);
+                let ans = tui_hud::request_clarification(&format!("🔐 {}\n{}", req.subject, req.reason), &options).await;
+                return if ans.starts_with('[') { Approval::Deny } else { sandbox::parse_approval_answer(&ans) };
+            }
             let question = format!(
                 "🔐 @{} quiere ejecutar `{}`:\n{}\nMotivo de la consulta: {}",
                 req.agent, req.tool, req.subject, req.reason

@@ -11,6 +11,7 @@ pub mod static_server;
 pub mod vision_cdp;
 mod web_fetch;
 pub mod web_rag;
+pub mod web_search;
 
 use crate::config::HarnessConfig;
 use crate::core::checkpoint;

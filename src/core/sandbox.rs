@@ -408,6 +408,12 @@ fn always_key(req: &ApprovalRequest) -> String {
     format!("{}:{}", req.tool, req.subject.trim())
 }
 
+/// Pregunta a la persona, si hay alguna que pueda responder.
+pub async fn ask_person(req: ApprovalRequest) -> Option<Approval> {
+    let approver = approver_slot().read().ok().and_then(|g| g.clone())?;
+    Some(approver(req).await)
+}
+
 /// Resuelve un `Verdict`. Devuelve `Ok(())` si se puede ejecutar o `Err(mensaje_corto)`.
 pub async fn enforce(verdict: Verdict, req: ApprovalRequest) -> Result<(), String> {
     match verdict {

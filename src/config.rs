@@ -55,6 +55,18 @@ pub struct WebConfig {
     /// Abrir con el navegador instalado las páginas que solo tienen texto al ejecutar su JavaScript.
     #[serde(default = "d_true")]
     pub render_js: bool,
+    /// Buscar con Parallel, TinyFish y Exa, gratuitos y sin clave: `ask` (una vez) · `allow` · `deny`.
+    #[serde(default)]
+    pub free_services: FreeServices,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FreeServices {
+    #[default]
+    Ask,
+    Allow,
+    Deny,
 }
 
 fn d_autonomy() -> String {
@@ -67,7 +79,7 @@ fn d_web_results() -> usize {
 
 impl Default for WebConfig {
     fn default() -> Self {
-        Self { searxng_url: String::new(), language: String::new(), max_results: d_web_results(), public_fallback: true, render_js: true }
+        Self { searxng_url: String::new(), language: String::new(), max_results: d_web_results(), public_fallback: true, render_js: true, free_services: FreeServices::Ask }
     }
 }
 

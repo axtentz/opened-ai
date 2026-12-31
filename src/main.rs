@@ -305,8 +305,8 @@ async fn main() -> Result<()> {
             println!(
                 "Buscador:    {}",
                 match config.web.searxng() {
-                    Some(u) => tools::web_rag::searxng_status(&u).await,
-                    None => "fuentes públicas (sin SearXNG configurado)".to_string(),
+                    Some(u) => tools::web_search::searxng_status(&u).await,
+                    None => tools::web_search::services_status(&config.web).to_string(),
                 }
             );
             let mut servers: Vec<_> = config.mcp_servers.iter().collect();
