@@ -1,7 +1,7 @@
 use crate::core::client::{next_call_id, FunctionCall, ToolCall};
 use regex::Regex;
 use serde_json::{Map, Value};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::OnceLock;
 
@@ -285,6 +285,8 @@ const STUCK_AT: usize = 20;
 const NUDGE_EVERY: usize = 6;
 /// Búsquedas seguidas sin nada nuevo tras las que no se hacen más: ya se avisó dos veces.
 const SEARCHES_CLOSED_AT: usize = 12;
+/// Veces que se abre una misma página web antes de sugerir cómo ir a lo que se busca; se repite cada tantas.
+const SAME_PAGE: usize = 5;
 
 /// Buscar o listar, también desde la consola. Leer un archivo no cuenta: puede hacer falta para escribir.
 fn is_search(tool: &str, args: &Value) -> bool {
@@ -301,7 +303,13 @@ fn is_search(tool: &str, args: &Value) -> bool {
 
 /// Herramientas que solo miran: su valor está en las líneas que enseñan, no en cómo se pidieron.
 fn is_lookup(tool: &str) -> bool {
-    matches!(tool, "read_file" | "search_code" | "find_files" | "list_files" | "shell_exec" | "git_diff")
+    matches!(tool, "read_file" | "search_code" | "find_files" | "list_files" | "shell_exec" | "git_diff" | "web_rag")
+}
+
+/// La página que abre esta llamada a `web_rag`; `None` si es una búsqueda.
+fn web_page(tool: &str, arguments: &str) -> Option<String> {
+    let args: Value = serde_json::from_str(arguments).ok().filter(|_| tool == "web_rag")?;
+    args["url"].as_str().map(str::trim).filter(|u| !u.is_empty()).map(str::to_string)
 }
 
 fn file_name(path: &str) -> String {
@@ -327,7 +335,7 @@ fn split_location(line: &str) -> (Option<String>, &str) {
 /// Líneas que no informan de nada: avisos de búsqueda vacía y rótulos de la consola.
 fn is_filler(line: &str) -> bool {
     line.is_empty()
-        || ["Sin coincidencias", "[TOTAL EXACTO", "[LISTA INCOMPLETA", "[No se buscó", "Exit Code:", "STDOUT:", "STDERR:"].iter().any(|p| line.starts_with(p))
+        || ["Sin coincidencias", "[TOTAL EXACTO", "[LISTA INCOMPLETA", "[No se buscó", "Exit Code:", "STDOUT:", "STDERR:", "[Fuente:", "[Continúa:", "[Es un extracto"].iter().any(|p| line.starts_with(p))
 }
 
 struct Call {
@@ -373,6 +381,9 @@ pub struct LoopGuard {
     misses: usize,
     miss_nudges: usize,
     absent: Vec<String>,
+    /// Veces que se abrió cada página web, y la que toca avisar.
+    pages: HashMap<String, usize>,
+    page_due: Option<(String, usize)>,
 }
 
 impl LoopGuard {
@@ -390,6 +401,8 @@ impl LoopGuard {
             misses: 0,
             miss_nudges: 0,
             absent: Vec::new(),
+            pages: HashMap::new(),
+            page_due: None,
         }
     }
 
@@ -429,7 +442,15 @@ impl LoopGuard {
             c.applied_edit = ok && crate::tools::is_edit_tool(tool_name);
         }
         let first_time = self.seen.insert((sig, hash));
-        let news = if is_lookup(tool_name) {
+        if let Some(url) = web_page(tool_name, arguments).filter(|_| ok) {
+            let n = self.pages.entry(crate::tools::web_pages::same_page(&url)).or_default();
+            *n += 1;
+            self.page_due = (*n % SAME_PAGE == 0).then_some((url, *n));
+        }
+        let news = if tool_name == "web_rag" && !ok {
+            // Que otra dirección falle no enseña nada, aunque cada error diga un nombre distinto
+            false
+        } else if is_lookup(tool_name) {
             self.learn(tool_name, arguments, text)
         } else {
             // Una edición que no se aplicó no es un avance aunque cada intento sea distinto
@@ -452,7 +473,11 @@ impl LoopGuard {
         self.stale += 1;
         let args: Value = serde_json::from_str(arguments).unwrap_or_default();
         self.empty += usize::from(is_search(tool_name, &args));
-        let (list, key) = if tool_name == "read_file" { (&mut self.reread, "path") } else { (&mut self.searched, "query") };
+        let (list, key) = match tool_name {
+            "read_file" => (&mut self.reread, "path"),
+            "web_rag" if web_page(tool_name, arguments).is_some() => (&mut self.reread, "url"),
+            _ => (&mut self.searched, "query"),
+        };
         let what = [key, "pattern", "command"].iter().find_map(|k| args[*k].as_str()).unwrap_or("");
         let what: String = what.chars().take(50).collect();
         if !what.is_empty() && !list.contains(&what) {
@@ -463,12 +488,15 @@ impl LoopGuard {
     /// Guarda las líneas de una consulta; `true` si alguna no se había visto.
     fn learn(&mut self, tool: &str, arguments: &str, text: &str) -> bool {
         let args: Value = serde_json::from_str(arguments).unwrap_or_default();
-        let opened = args["path"].as_str().filter(|_| tool == "read_file").map(file_name);
+        let page = web_page(tool, arguments);
+        // De una lista de resultados, lo nuevo son las páginas: los resúmenes cambian con cada consulta
+        let results = tool == "web_rag" && page.is_none();
+        let opened = args["path"].as_str().filter(|_| tool == "read_file").map(file_name).or(page.map(|p| crate::tools::web_pages::same_page(&p)));
         // Abrir un archivo por primera vez es una novedad aunque repita el contenido de otro
         let mut news = opened.as_ref().is_some_and(|f| self.lines.insert(hash_of(&["abierto", f])));
         for raw in without_times(text).lines() {
             let (found_in, line) = split_location(raw);
-            if is_filler(line) {
+            if is_filler(line) || (results && !line.starts_with("- URL:")) {
                 continue;
             }
             let anywhere = self.lines.insert(hash_of(&[line]));
@@ -482,6 +510,12 @@ impl LoopGuard {
 
     /// Aviso para el modelo cuando lleva varias consultas sin averiguar nada nuevo.
     pub fn nudge(&mut self) -> Option<String> {
+        if let Some((url, n)) = self.page_due.take() {
+            return Some(format!(
+                "[MISMA PÁGINA]: has abierto {} veces {}. Para ir a lo que buscas, pide `url` y `query` juntos: devuelve solo los tramos que hablan de ello. Si ya tienes el dato, o no está ahí, sigue con la tarea.",
+                n, url
+            ));
+        }
         let missed = self.misses / NUDGE_EVERY > self.miss_nudges;
         self.miss_nudges = self.misses / NUDGE_EVERY;
         if self.stale / NUDGE_EVERY <= self.nudges {
@@ -526,6 +560,7 @@ impl LoopGuard {
 
     /// El estado del workspace cambió: las lecturas previas ya no son redundantes.
     pub fn note_mutation(&mut self) {
+        self.pages.clear();
         self.recent.retain(|c| c.applied_edit);
     }
 
@@ -682,6 +717,27 @@ mod tests {
         assert!(g.stale > 8);
         g.note_result("apply_diff", &e("b"), "[OK]", true);
         assert_eq!(g.stale, 0);
+    }
+
+    #[test]
+    fn the_web_follows_the_same_rules_as_the_project() {
+        let mut g = LoopGuard::new(2);
+        let mut run = |args: Value, out: &str, ok: bool| {
+            g.note_result("web_rag", &args.to_string(), out, ok);
+            (g.nudge(), g.is_stuck())
+        };
+        // Leer un manual largo por partes es trabajo de verdad: se sugiere un atajo, nada más
+        for n in 1..=12 {
+            let (said, stuck) = run(serde_json::json!({ "url": "https://a.dev/manual", "page": n }), &format!("[Fuente: https://a.dev/manual | parte {n}/12]\ncapítulo {n}"), true);
+            assert_eq!(said.is_some_and(|t| t.contains("[MISMA PÁGINA]") && t.contains("`query`")), n % SAME_PAGE == 0, "{n}");
+            assert!(!stuck);
+        }
+        // Buscar lo mismo con otras palabras trae las mismas páginas con otro resumen
+        let found = |n: usize| format!("🔍 [5 resultados para `q{n}`]\n1. **A**\n   - URL: https://a.dev/1\n   - Resumen: tramo {n}");
+        let said: Vec<String> = (0..7).filter_map(|n| run(serde_json::json!({ "query": format!("q{n}") }), &found(n), true).0).collect();
+        assert!(said.len() == 1 && said[0].contains("[SIN NOVEDADES]") && said[0].contains("«q3»"), "{:?}", said);
+        let (said, _) = run(serde_json::json!({ "query": "otra cosa" }), "   - URL: https://b.dev/nueva", true);
+        assert!(said.is_none());
     }
 
     #[test]

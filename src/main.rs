@@ -360,7 +360,9 @@ async fn main() -> Result<()> {
         }
         Commands::WebRag { query_or_url } => {
             let args = if query_or_url.starts_with("http://") || query_or_url.starts_with("https://") {
-                json!({ "url": query_or_url, "max_chars": 4000 })
+                // `oai web-rag "https://… lo que busco"` va a esa parte de la página
+                let (url, query) = query_or_url.split_once(char::is_whitespace).unwrap_or((&query_or_url, ""));
+                json!({ "url": url, "query": query, "max_chars": 4000 })
             } else {
                 json!({ "query": query_or_url, "max_chars": 4000 })
             };

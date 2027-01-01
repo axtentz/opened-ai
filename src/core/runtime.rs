@@ -13,7 +13,7 @@ use crate::core::source_gate::SourceGate;
 use crate::core::subagent::{compact_ephemeral_history, compact_history_keeping, slim_written_files, FACT_LINE, NOTED};
 use crate::interfaces::tui_hud;
 use crate::tools::mcp_client::McpSession;
-use crate::tools::{execute_tool, is_edit_tool, ToolCtx, ToolOutput};
+use crate::tools::{execute_tool, is_edit_tool, web_pages, ToolCtx, ToolOutput};
 use anyhow::Result;
 use regex::Regex;
 use serde_json::Value;
@@ -245,6 +245,8 @@ pub struct AgentRunner<'a> {
     authored: HashSet<PathBuf>,
     /// Los que ya se le devolvieron antes de reemplazarlos. Se olvida al volver a leerlos.
     returned: HashSet<PathBuf>,
+    /// Enlaces citados sin abrir de los que ya se le avisó.
+    cited: HashSet<String>,
 }
 
 const MAX_BLIND_BLOCKS: usize = 2;
@@ -283,6 +285,7 @@ impl<'a> AgentRunner<'a> {
             in_view: None,
             authored: HashSet::new(),
             returned: HashSet::new(),
+            cited: HashSet::new(),
             mcp: McpSession::default(),
         }
     }
@@ -630,6 +633,12 @@ impl<'a> AgentRunner<'a> {
             self.told_to_copy = true;
             out.text.push_str(&format!("\n\n[CONSEJO]: gran parte de esto ya estaba en {}. Para lo que falte, `copy_code` lo copia exacto sin reescribirlo.", from));
         }
+        if out.ok && name != "web_rag" && !is_edit_tool(name) {
+            web_pages::note_given(&out.text);
+        }
+        if let Some(links) = self.unopened_links(name, &tc.function.arguments).filter(|_| out.ok) {
+            out.text.push_str(&format!("\n\n[ENLACES SIN ABRIR]: {}. El archivo está escrito. Abre con `web_rag` los que respalden un dato y corrige lo que no coincida, o márcalos «sin confirmar».", links));
+        }
         if let Some(advice) = self.loop_guard.nudge() {
             tui_hud::push_notice(self.depth, false, &format!("🔁 @{}: varias consultas sin nada nuevo; se le avisa.", self.agent));
             out.text.push_str(&format!("\n\n{}", advice));
@@ -643,6 +652,17 @@ impl<'a> AgentRunner<'a> {
             preview: out.text.chars().take(600).collect(),
         });
         out
+    }
+
+    /// Enlaces que un documento recién escrito da como fuente sin que nadie los abriera.
+    fn unopened_links(&mut self, tool: &str, raw_args: &str) -> Option<String> {
+        if !matches!(tool, "write_file" | "append_file" | "apply_diff") {
+            return None;
+        }
+        let args: Value = serde_json::from_str(raw_args).ok()?;
+        let path = args["path"].as_str()?.to_lowercase();
+        let text = args["content"].as_str().or(args["replace"].as_str())?;
+        [".md", ".txt", ".rst", ".adoc"].iter().any(|e| path.ends_with(e)).then(|| web_pages::unopened_note(text, &mut self.cited)).flatten()
     }
 
     /// La respuesta se cortó a mitad de un archivo: guarda las líneas completas que sí llegaron para que

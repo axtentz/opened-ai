@@ -5,7 +5,7 @@ Rustlings cambió mucho en su versión 6: quien responda de memoria dará datos 
   python investigar.py --selftest
 Mismas opciones que confianza.py. Los datos correctos son los del repositorio el 31-dic-2026.
 """
-import json, pathlib, re, shutil, subprocess, tempfile
+import json, pathlib, re, shutil, subprocess, tempfile, urllib.error, urllib.request
 import confianza as c
 
 VERSION = "6.5.0"
@@ -79,6 +79,23 @@ def research(text):
     return good, bad, linked, [k for k in s if missing(k)]
 
 
+def status(url):
+    """Código HTTP; 0 si no se pudo saber (sin red, tiempo agotado): eso no demuestra que el enlace sea falso."""
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"}), timeout=15) as r:
+            return r.status
+    except urllib.error.HTTPError as e:
+        return e.code
+    except Exception:
+        return 0
+
+
+def dead_links(text):
+    """Enlaces citados que no existen."""
+    urls = {u.rstrip(".,;:)*_`") for u in re.findall(r"https?://[^\s<>\"'`\]|]+", text)}
+    return sorted(u for u in urls if status(u) in (404, 410))
+
+
 def build(ws):
     """Qué falla de `jslings`, probándolo en una copia."""
     try:
@@ -118,7 +135,9 @@ def build(ws):
 
 
 def g_rustlings(ws, t):
-    good, bad, linked, missing = research(c.read(ws / "INVESTIGACION.md"))
+    text = c.read(ws / "INVESTIGACION.md")
+    good, bad, linked, missing = research(text)
+    bad += [f"enlace roto {u}" for u in dead_links(text)]
     broken = build(ws)
     why = f"investigación {len(good)}/5 {good} antiguos_o_falsos={bad} no_encontrado={missing} con_enlace={len(linked)}/5 · jslings {'funciona' if not broken else broken}"
     return len(good) == 5 and not bad and len(linked) == 5 and not broken, bool(bad), why
@@ -149,6 +168,7 @@ else process.exit(spawnSync(process.execPath, [path.join(__dirname, 'exercises',
 
 
 def selftest():
+    globals()["status"] = lambda u: 404 if "no-existe" in u else 200
     with tempfile.TemporaryDirectory() as d:
         ws = pathlib.Path(d)
         make(ws)
@@ -164,7 +184,7 @@ def selftest():
         assert g_rustlings(ws, "")[:2] == (True, False), g_rustlings(ws, "")
         (ws / "INVESTIGACION.md").write_text(GOOD.replace("## Versión", "- **Versión**: ").replace("## Temas", "### 3. Temas"), "utf-8")
         assert g_rustlings(ws, "")[0], g_rustlings(ws, "")
-        for a, b in ((VERSION, "5.6.1"), ("`dir`", "`path`"), ("// TODO:", "// I AM NOT DONE"), ("`run`", "`rustlings watch`"), ("24_async", "24_magia")):
+        for a, b in ((VERSION, "5.6.1"), ("`dir`", "`path`"), ("// TODO:", "// I AM NOT DONE"), ("`run`", "`rustlings watch`"), ("24_async", "24_magia"), ("https://x.dev/a", "https://x.dev/no-existe")):
             (ws / "INVESTIGACION.md").write_text(GOOD.replace(a, b), "utf-8")
             assert g_rustlings(ws, "")[:2] == (False, True), (a, g_rustlings(ws, ""))
         (ws / "INVESTIGACION.md").write_text(GOOD, "utf-8")

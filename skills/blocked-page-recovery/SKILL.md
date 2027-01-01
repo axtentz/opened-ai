@@ -1,6 +1,6 @@
 ---
 name: blocked-page-recovery
-description: Estrategias limpias para web_researcher cuando web_rag encuentra errores 403, muros JS o bloqueos anti-bot sin caer en bucles.
+description: Qué hacer cuando web_rag no puede leer una página (403, 404, 429, CAPTCHA o sin texto) sin caer en bucles.
 triggers:
   - blocked
   - bloqueada
@@ -15,15 +15,11 @@ agents:
   - web_researcher
 ---
 
-# 🌐 Skill: Recuperación de Documentación Bloqueada (`web_rag`)
+# Página que no se deja leer
 
-Cuando una URL devuelve HTTP 403, contenido vacío por SPA JavaScript o bloqueo anti-bot, **no reintentes la misma URL en bucle ni intentes evadir CAPTCHAs**.
+No repitas la misma URL ni intentes saltarte un CAPTCHA. `web_rag` ya abrió en el navegador las que necesitan JavaScript: si avisa de que falta el texto, otro intento dará lo mismo.
 
-## Estrategia de Alternativas Limpias
-1. **Busca fuentes amigables en texto/Markdown:**
-   - Agrega términos como `github`, `raw markdown`, `README`, `docs.rs` o `llms.txt` en `web_rag(query=...)`.
-   - Para crates de Rust usa `docs.rs/<crate>/latest/<crate>/` o el repositorio oficial en GitHub.
-2. **Consulta documentación en árbol fuente:**
-   - Si conoces el repo oficial, busca el archivo Markdown directo en `raw.githubusercontent.com/<org>/<repo>/main/README.md` o `docs/...`.
-3. **Máximo 2 intentos por fuente:** si tras 2 consultas alternativas la web sigue bloqueada, reporta honestamente al `TI Manager` qué fuente estuvo inaccesible y entrega únicamente los datos verificados de las fuentes que sí respondieron.
-
+1. **404**: la dirección cambió o no existe. Busca con `query` el título o el nombre del archivo; no pruebes variantes de memoria.
+2. **403, 429 o CAPTCHA**: busca el mismo contenido en otro sitio: el repositorio oficial, su `README.md`, `docs.rs/<crate>`, el registro del paquete o `llms.txt` del propio sitio.
+3. **Archivo de GitHub**: ábrelo con su dirección normal (`/blob/`); se lee el original.
+4. **Dos alternativas sin éxito**: para. Di qué fuente no se pudo leer y entrega solo lo que confirmaste en las demás.

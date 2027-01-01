@@ -586,6 +586,9 @@ pub async fn run_subagent_with_sources(
         final_deliverable = format!("{}...\n[{}]", truncated, rest);
     }
 
+    if let Some(links) = crate::tools::web_pages::unopened_note(&final_deliverable, &mut Default::default()) {
+        final_deliverable.push_str(&format!("\n[ENLACES SIN ABRIR]: {}.", links));
+    }
     if let Some(w) = sources.unread_warning().filter(|_| edits_made > 0) {
         final_deliverable.push_str(&format!("\n{}", w));
     }

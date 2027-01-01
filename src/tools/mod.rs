@@ -10,6 +10,7 @@ pub mod proc;
 pub mod static_server;
 pub mod vision_cdp;
 mod web_fetch;
+pub mod web_pages;
 pub mod web_rag;
 pub mod web_search;
 
@@ -470,13 +471,13 @@ pub fn get_tools_schema(allowed_tools: &[String]) -> Vec<Value> {
                 "type": "function",
                 "function": {
                     "name": "web_rag",
-                    "description": "Busca en la web (`query`) o lee una página como Markdown (`url`), con sus enlaces para seguir navegando.",
+                    "description": "Busca en la web (`query`) o lee una página (`url`), con sus enlaces. Con las dos, va a lo que buscas dentro de esa página.",
                     "parameters": {
                         "type": "object",
                         "properties": {
-                            "query": { "type": "string", "description": "Consulta técnica a buscar en la web" },
-                            "url": { "type": "string", "description": "URL directa opcional para extraer su documentación en Markdown" },
-                            "page": { "type": "integer", "description": "Con `url`: parte de la página a leer si es larga (default 1)" },
+                            "query": { "type": "string", "description": "Qué buscar" },
+                            "url": { "type": "string", "description": "Dirección de la página" },
+                            "page": { "type": "integer", "description": "Con `url`: parte a leer si es larga" },
                             "max_chars": { "type": "integer", "description": "Límite máximo de caracteres (default 5000)" }
                         }
                     }

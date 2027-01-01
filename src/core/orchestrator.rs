@@ -551,6 +551,7 @@ pub async fn run_orchestrator_with_session(
         *session = OrchestratorSession::new(config, workspace);
     }
     let minutes = config.context_budget.minutes(tui_hud::is_attended());
+    crate::tools::web_pages::note_given(user_goal);
     let sources = SourceGate::from_request(workspace, user_goal).with_minutes(minutes);
     let mut goal_msg = crate::core::agent_spec::manager_user_message(workspace, user_goal);
     sources.check_premise(workspace).await;
@@ -708,6 +709,9 @@ pub async fn run_orchestrator_with_session(
                     ));
                 }
                 final_text = format!("{}\n{}", why.for_user(minutes), final_text.trim());
+            }
+            if let Some(links) = crate::tools::web_pages::unopened_note(&final_text, &mut Default::default()) {
+                final_text.push_str(&format!("\n\nℹ️ Enlaces que `oai` no abrió en esta sesión: {}.", links));
             }
             session.messages.push(ChatMessage::assistant_turn(&resp, None));
             session.save(workspace);

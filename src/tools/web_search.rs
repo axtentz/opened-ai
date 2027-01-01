@@ -5,6 +5,7 @@
 use crate::config::{FreeServices, WebConfig};
 use crate::core::sandbox::{self, Approval, ApprovalRequest, PermissionMode};
 use crate::tools::web_fetch::{self, connection_error};
+use crate::tools::web_pages::Cache;
 use crate::tools::web_rag::{is_captcha_challenge, parse_ddg_html_results, strip_tags_and_entities};
 use reqwest::Client;
 use serde_json::{json, Value};
@@ -34,6 +35,7 @@ impl Hit {
     }
 }
 
+#[derive(Clone)]
 pub struct Found {
     pub engine: String,
     pub hits: Vec<Hit>,
@@ -243,7 +245,7 @@ pub fn services_status(web: &WebConfig) -> &'static str {
 
 // ───────────────────────────── Relación con lo buscado ─────────────────────────────
 
-fn fold(text: &str) -> String {
+pub fn fold(text: &str) -> String {
     text.to_lowercase()
         .chars()
         .map(|c| match c {
@@ -260,7 +262,7 @@ fn fold(text: &str) -> String {
 }
 
 /// Palabras con significado de la búsqueda, sin tildes ni plural.
-fn terms(query: &str) -> Vec<String> {
+pub fn terms(query: &str) -> Vec<String> {
     const EMPTY: &str = " a al and as at be by can como con cual cuales cuando de del desde do does donde el en entre es esta este for from hacer has hay how i in is it la las lo los mas me mi no o of on or para pero por porque que se ser si sin site sobre su sus the to un una uno use usar using what when where which why with y ";
     let mut out: Vec<String> = Vec::new();
     for w in fold(query).split(|c: char| !c.is_alphanumeric()) {
@@ -276,7 +278,7 @@ fn terms(query: &str) -> Vec<String> {
 }
 
 /// ¿Alguna palabra de `folded` empieza por `term`? Un número debe ser la palabra entera.
-fn mentions(folded: &str, term: &str) -> bool {
+pub fn mentions(folded: &str, term: &str) -> bool {
     let number = term.chars().all(|c| c.is_ascii_digit());
     folded.match_indices(term).any(|(i, _)| {
         let before = folded[..i].chars().next_back().is_none_or(|c| !c.is_alphanumeric());
@@ -360,7 +362,8 @@ fn best_part(text: &str, terms: &[String], cap: usize) -> String {
 pub fn list_results(found: &Found, query: &str, max_chars: usize) -> String {
     let terms = terms(query);
     let mut out = format!("🔍 [WEB RAG ({}) — {} resultados para `{}`]\n\n", found.engine, found.hits.len(), query);
-    let mut used = out.chars().count();
+    const REMINDER: &str = "Son resúmenes: antes de dar un dato o citar un enlace, ábrelo con `url`.\n";
+    let mut used = out.chars().count() + REMINDER.chars().count();
     for (i, h) in found.hits.iter().enumerate() {
         let title: String = h.title.chars().take(120).collect();
         let head = format!("{}. **{}**\n   - URL: {}\n", i + 1, title, h.url);
@@ -374,12 +377,25 @@ pub fn list_results(found: &Found, query: &str, max_chars: usize) -> String {
         used += entry.chars().count();
         out.push_str(&entry);
     }
-    out
+    out + REMINDER
 }
 
 // ───────────────────────────── Búsqueda ─────────────────────────────
 
+static SEARCHES: Cache<Found> = Cache::new(64);
+
+/// Repetir una búsqueda en la misma sesión no vuelve a salir a internet.
 pub async fn search(client: &Client, query: &str, web: &WebConfig) -> Result<Found, String> {
+    let key = format!("{}|{}|{}", web.searxng().unwrap_or_default(), web.max_results, fold(query));
+    if let Some(f) = SEARCHES.get(&key) {
+        return Ok(f);
+    }
+    let found = search_now(client, query, web).await?;
+    SEARCHES.put(&key, 1, found.clone());
+    Ok(found)
+}
+
+async fn search_now(client: &Client, query: &str, web: &WebConfig) -> Result<Found, String> {
     static DENIED: LazyLock<tokio::sync::Mutex<bool>> = LazyLock::new(|| tokio::sync::Mutex::new(false));
     let limit = web.max_results.clamp(1, 10);
     // Lo que falla en un buscador propio se cuenta siempre; de los demás, solo si no se encontró nada mejor
@@ -427,7 +443,7 @@ pub async fn search(client: &Client, query: &str, web: &WebConfig) -> Result<Fou
         },
     }
     own.extend(failed);
-    let hits = keep_clearly_related(query, search_open_tech_apis(client, query).await);
+    let hits = keep_clearly_related(query, search_open_tech_apis(client, query, &web.language).await);
     if hits.is_empty() {
         return Err(format!(
             "[ERROR web_rag]: sin resultados útiles para `{}` ({}; GitHub, Hacker News y Wikipedia no tienen nada relacionado). Reformula con menos palabras o lee una `url` directa. Si sigue sin aparecer, dilo en tu respuesta: no lo completes de memoria.",
@@ -521,8 +537,20 @@ async fn search_tavily(client: &Client, api_key: &str, query: &str, limit: usize
     Some(hits).filter(|h| !h.is_empty())
 }
 
+/// Wikipedia en español si la pregunta lo está; si no, en el idioma configurado o en inglés.
+fn wikipedia_language(query: &str, configured: &str) -> String {
+    const SPANISH: &str = " como con cual cuales cuando cuanto cuantos de del desde donde el en es esta este hay la las lo los para por que quien se sin sobre su un una y ";
+    let q = query.to_lowercase();
+    if q.contains(['ñ', '¿', '¡', 'á', 'í', 'ó', 'ú']) || q.split_whitespace().any(|w| SPANISH.contains(&format!(" {} ", w))) {
+        return "es".into();
+    }
+    let code: String = configured.trim().chars().take_while(|c| c.is_ascii_alphabetic()).collect::<String>().to_lowercase();
+    if (2..=3).contains(&code.len()) && code != "all" { code } else { "en".into() }
+}
+
 /// Consulta paralela a APIs técnicas públicas (GitHub + HackerNews + Wikipedia) sin CAPTCHAs
-async fn search_open_tech_apis(client: &Client, query: &str) -> Vec<Hit> {
+async fn search_open_tech_apis(client: &Client, query: &str, language: &str) -> Vec<Hit> {
+    let wiki = wikipedia_language(query, language);
     let enc = urlencoding_simple(query);
     let gh_url = format!(
         "https://api.github.com/search/repositories?q={}&sort=stars&per_page=3",
@@ -533,8 +561,8 @@ async fn search_open_tech_apis(client: &Client, query: &str) -> Vec<Hit> {
         enc
     );
     let wp_url = format!(
-        "https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch={}&format=json&srlimit=2",
-        enc
+        "https://{}.wikipedia.org/w/api.php?action=query&list=search&srsearch={}&format=json&srlimit=2",
+        wiki, enc
     );
 
     let (gh_res, hn_res, wp_res) = tokio::join!(
@@ -596,7 +624,7 @@ async fn search_open_tech_apis(client: &Client, query: &str) -> Vec<Hit> {
                     let snippet = strip_tags_and_entities(item["snippet"].as_str().unwrap_or(""));
                     if !title.is_empty() {
                         let slug = title.replace(' ', "_");
-                        out.push(Hit::new(&format!("[Wikipedia] {}", title), &format!("https://en.wikipedia.org/wiki/{}", slug), &snippet));
+                        out.push(Hit::new(&format!("[Wikipedia] {}", title), &format!("https://{}.wikipedia.org/wiki/{}", wiki, slug), &snippet));
                     }
                 }
             }
@@ -668,6 +696,22 @@ mod tests {
         assert_eq!(f.hits, [Hit::new("https://docs.rs/tokio", "https://docs.rs/tokio", "tokio select\ncancel safety")]);
     }
 
+    /// Sale a internet: `cargo test -- --ignored every_free_service --nocapture`.
+    #[tokio::test]
+    #[ignore]
+    async fn every_free_service_answers() {
+        for s in services() {
+            let t0 = Instant::now();
+            let hits = ask_service(&Client::new(), &s, "tokio select cancel safety", 5).await;
+            let shown = hits.as_ref().map(|h| h.iter().map(|h| format!("{} ({} car.)", h.url, h.text.len())).collect::<Vec<_>>());
+            println!("{} en {:.1} s: {:?}", s.name, t0.elapsed().as_secs_f32(), shown);
+            assert!(hits.is_ok_and(|h| !h.is_empty()), "{}", s.name);
+        }
+        let open = search_open_tech_apis(&Client::new(), "historia de Quito", "").await;
+        println!("APIs abiertas: {:?}", open.iter().map(|h| &h.url).collect::<Vec<_>>());
+        assert!(open.iter().any(|h| h.url.contains("es.wikipedia.org")));
+    }
+
     #[test]
     fn unrelated_results_are_dropped_or_flagged() {
         let q = "precio dólar hoy Colombia";
@@ -681,6 +725,8 @@ mod tests {
         let (kept, notes) = keep_related("receta de pan casero", vec![hit("Homemade bread", "flour")], 5);
         assert!(kept.len() == 1 && notes.len() == 1);
         assert_eq!(terms("¿Cómo usar los ejercicios de Rust 24?"), ["ejercicio", "rust", "24"]);
+        let wiki = |q: &str, l: &str| wikipedia_language(q, l);
+        assert_eq!((wiki("historia de Quito", ""), wiki("tokio select", ""), wiki("tokio select", "fr-FR"), wiki("tokio", "all")), ("es".into(), "en".into(), "fr".into(), "en".into()));
         assert!(mentions("node v24 24.1", "24") && !mentions("puerto 2400", "24"));
     }
 

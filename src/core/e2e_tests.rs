@@ -1149,3 +1149,36 @@ async fn a_big_file_is_not_replaced_by_a_fragment_without_a_warning() {
     assert!(last_tool(3).starts_with("[OK]"), "si insiste, se respeta: {}", last_tool(3));
     let _ = std::fs::remove_dir_all(&ws);
 }
+
+#[tokio::test]
+async fn a_link_nobody_opened_is_told_to_the_writer_the_manager_and_the_user() {
+    let site = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let page = format!("http://{}/", site.local_addr().unwrap());
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = site.accept().await {
+            let _ = s.read(&mut [0u8; 4096]).await;
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\nconnection: close\r\n\r\nversion 6.5").await;
+        }
+    });
+    let report = "La versión es 6.5: https://inventada-e2e.dev/info y https://dada-e2e.dev/guia";
+    let (url, mock) = start_mock(vec![
+        sse_tool_call("delegate_subagent", json!({ "agent_name": "dev", "task_brief": "investiga https://inventada-e2e.dev/info y escribe informe.md" })),
+        sse_tool_call("web_rag", json!({ "url": page })),
+        sse_tool_call("write_file", json!({ "path": "informe.md", "content": report })),
+        sse_tool_call("read_file", json!({ "path": "informe.md" })),
+        sse_text(report),
+        sse_text(report),
+    ])
+    .await;
+    let ws = tmp_ws("enlaces");
+    let mut cfg = config(&url, &DEV.replace("write_file", "web_rag, write_file"));
+    cfg.permissions.allowed_private_hosts = vec!["127.0.0.1".into()];
+    let client = LlamaClient::new(cfg.server.clone()).unwrap();
+    let sum = run_orchestrator(&client, &cfg, &ws, "haz un informe a partir de https://dada-e2e.dev/guia").await.unwrap();
+    let reqs = mock.requests.lock().unwrap();
+    let noted = |t: &str| t.contains("https://inventada-e2e.dev/info (no salió en ninguna búsqueda") && !t.contains("guia (");
+    assert!(reqs[3].to_string().contains("[ENLACES SIN ABRIR]") && noted(&reqs[3].to_string()), "{}", reqs[3]);
+    assert!(ws.join("informe.md").is_file(), "avisar no impide escribir");
+    assert!(noted(&reqs[5].to_string()) && noted(&sum.final_response), "{}", sum.final_response);
+    let _ = std::fs::remove_dir_all(&ws);
+}
