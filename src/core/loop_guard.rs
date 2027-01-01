@@ -287,6 +287,8 @@ const NUDGE_EVERY: usize = 6;
 const SEARCHES_CLOSED_AT: usize = 12;
 /// Veces que se abre una misma página web antes de sugerir cómo ir a lo que se busca; se repite cada tantas.
 const SAME_PAGE: usize = 5;
+/// Repeticiones inútiles de una consulta web antes de no hacerla más (la primera vez no cuenta).
+const WEB_REPEATS: usize = 2;
 
 /// Buscar o listar, también desde la consola. Leer un archivo no cuenta: puede hacer falta para escribir.
 fn is_search(tool: &str, args: &Value) -> bool {
@@ -384,6 +386,9 @@ pub struct LoopGuard {
     /// Veces que se abrió cada página web, y la que toca avisar.
     pages: HashMap<String, usize>,
     page_due: Option<(String, usize)>,
+    /// Veces que una misma consulta web no enseñó nada nuevo. No se olvida al resumir el historial: internet
+    /// no cambia entre medias, y olvidarlo deja repetirla hasta agotar el tiempo.
+    web_repeats: HashMap<String, usize>,
 }
 
 impl LoopGuard {
@@ -403,6 +408,7 @@ impl LoopGuard {
             absent: Vec::new(),
             pages: HashMap::new(),
             page_due: None,
+            web_repeats: HashMap::new(),
         }
     }
 
@@ -416,6 +422,10 @@ impl LoopGuard {
             ));
         }
         let sig = signature(tool_name, arguments);
+        if self.web_repeats.get(&sig).is_some_and(|n| *n >= WEB_REPEATS) {
+            self.stale += BLOCK_WEIGHT;
+            return Err("[YA CONSULTADO]: esta misma consulta web ya se hizo varias veces y no enseña nada nuevo; no se repitió. Contesta con lo que ya sabes. Si lo que te preguntan no salió en las páginas que abriste, la respuesta es que no existe o no se encontró: dilo y cita dónde miraste.".into());
+        }
         let limit = if tool_name == "bg_logs" { POLL_REPEATS } else { self.max_repeats };
         let results: Vec<Option<u64>> = self.recent.iter().rev().filter(|c| c.sig == sig).map(|c| c.result).take(limit).collect();
         if results.len() == limit && results.iter().all(|r| *r == results[0]) {
@@ -471,6 +481,9 @@ impl LoopGuard {
             return;
         }
         self.stale += 1;
+        if tool_name == "web_rag" {
+            *self.web_repeats.entry(signature(tool_name, arguments)).or_default() += 1;
+        }
         let args: Value = serde_json::from_str(arguments).unwrap_or_default();
         self.empty += usize::from(is_search(tool_name, &args));
         let (list, key) = match tool_name {
@@ -592,6 +605,27 @@ mod tests {
         assert!(g.check_call("read_file", r#"{"path":"a"}"#).is_err());
         g.note_mutation();
         assert!(g.check_call("read_file", r#"{"path":"a"}"#).is_ok());
+    }
+
+    #[test]
+    fn the_same_web_query_is_closed_even_if_the_history_was_summarised() {
+        let (q, page) = (r#"{"query":"rustlings export"}"#, r#"{"url":"https://a.dev"}"#);
+        let mut g = LoopGuard::new(2);
+        let ask = |g: &mut LoopGuard, args: &str, out: &str| {
+            let r = g.check_call("web_rag", args);
+            if r.is_ok() {
+                g.note_result("web_rag", args, out, true);
+            }
+            g.note_compaction();
+            r
+        };
+        for _ in 0..3 {
+            assert!(ask(&mut g, q, "- URL: https://a.dev").is_ok());
+            assert!(ask(&mut g, page, "uso: init, run").is_ok());
+        }
+        assert!(ask(&mut g, q, "").unwrap_err().contains("[YA CONSULTADO]"));
+        assert!(ask(&mut g, page, "").is_err());
+        assert!(ask(&mut g, r#"{"query":"otra cosa"}"#, "- URL: https://b.dev").is_ok(), "buscar otra cosa sigue abierto");
     }
 
     #[test]

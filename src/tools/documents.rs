@@ -940,7 +940,7 @@ fn pdf(bytes: &[u8]) -> Result<Doc, String> {
         return Err(locked().into());
     }
     let mut out = Out::new(Kind::Pdf, "páginas");
-    let (mut empty, mut broken) = (0, 0);
+    let (mut empty, mut broken) = (Vec::new(), 0);
     for p in &pages {
         if out.full {
             break;
@@ -955,13 +955,16 @@ fn pdf(bytes: &[u8]) -> Result<Doc, String> {
         // Guion de final de línea que solo parte la palabra: «PUE-BLO» no se encontraría al buscar
         let text = text.replace("\u{ad} \n", "").replace("\u{ad}\n", "").replace('\u{ad}', "");
         out.part(&p.to_string(), &format!("## Página {}", p));
+        // Con interlineado amplio cada renglón parece un párrafo: esos huecos solo gastan contexto
+        let (full, paragraphs) = (text.lines().filter(|l| !l.trim().is_empty()).count(), text.trim().split("\n\n").filter(|t| !t.trim().is_empty()).count());
+        let spaced = full >= 4 && paragraphs * 10 >= full * 7;
         let mut blank = true;
         for l in text.lines().map(one_line) {
             if l.is_empty() {
                 blank = true;
                 continue;
             }
-            if std::mem::take(&mut blank) {
+            if std::mem::take(&mut blank) && !spaced {
                 out.blank();
             }
             out.line(&l);
@@ -970,14 +973,17 @@ fn pdf(bytes: &[u8]) -> Result<Doc, String> {
             broken += 1;
             out.line("[esta página no se pudo leer entera]");
         } else if text.trim().is_empty() {
-            empty += 1;
-            out.line("[sin texto: está en blanco o es una imagen]");
+            empty.push(p.to_string());
+            out.line("[sin texto: está en blanco o es una imagen escaneada; lo que ponga no se puede leer]");
         }
     }
-    if empty == pages.len() {
+    if empty.len() == pages.len() {
         out.note("Ninguna página tiene texto: parece escaneado. Haría falta reconocer el texto de las imágenes (OCR), y `oai` no lo hace: dilo en vez de suponer el contenido");
-    } else if empty > 0 {
-        out.note(format!("{} página(s) sin texto: pueden ser imágenes", empty));
+    } else if !empty.is_empty() {
+        // En la cabecera, que sale en cada lectura: si no, se relee el documento buscando lo que está ahí
+        let more = if empty.len() > 20 { "…" } else { "" };
+        empty.truncate(20);
+        out.note(format!("Página(s) {}{} sin texto: son imágenes o están en blanco. Si lo que se pide está ahí, no se puede leer: dilo y no lo busques más", empty.join(", "), more));
     }
     if broken > 0 {
         out.note(format!("{} página(s) no se pudieron leer enteras", broken));
@@ -1139,7 +1145,7 @@ pub mod tests {
     #[test]
     fn pdf_pages_are_numbered_and_scans_are_not_passed_off_as_empty() {
         let t = text(pdf_of(&["Presupuesto 2027", "", "Total: 1.250"]), Kind::Pdf);
-        assert!(t.contains("[PDF · páginas: 3.") && t.contains("3 → línea") && t.contains("Presupuesto 2027") && t.contains("1 página(s) sin texto"), "{}", t);
+        assert!(t.contains("[PDF · páginas: 3.") && t.contains("3 → línea") && t.contains("Presupuesto 2027") && t.contains("Página(s) 2 sin texto"), "{}", t);
         let page = t.split("## Página 3").nth(1).unwrap();
         assert!(page.contains("Total: 1.250"), "{}", t);
         assert!(text(pdf_of(&["", ""]), Kind::Pdf).contains("parece escaneado"));

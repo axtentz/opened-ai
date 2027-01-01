@@ -13,13 +13,14 @@ use crate::core::source_gate::SourceGate;
 use crate::core::subagent::{compact_ephemeral_history, compact_history_keeping, slim_written_files, FACT_LINE, NOTED};
 use crate::interfaces::tui_hud;
 use crate::tools::mcp_client::McpSession;
+use crate::tools::web_rag::UNTRUSTED_BANNER;
 use crate::tools::{execute_tool, is_edit_tool, web_pages, ToolCtx, ToolOutput};
 use anyhow::Result;
 use regex::Regex;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{LazyLock, OnceLock};
 use std::time::Instant;
 
 /// Tokens de un texto: ~3,2 caracteres por token en código y español, pero uno por cifra. Contar las
@@ -72,6 +73,9 @@ fn reads_to_note(messages: &[ChatMessage]) -> Vec<(usize, String)> {
     for (i, m) in messages.iter().enumerate() {
         for tc in m.tool_calls.iter().flatten() {
             let args: Value = serde_json::from_str(&tc.function.arguments).unwrap_or_default();
+            if let Some(url) = args["url"].as_str().map(str::trim).filter(|u| !u.is_empty() && tc.function.name == "web_rag") {
+                paths.insert(&tc.id, url.to_string());
+            }
             let Some(path) = args["path"].as_str().map(|p| p.replace('\\', "/")) else { continue };
             if is_edit_tool(&tc.function.name) {
                 found.retain(|(_, p)| *p != path);
@@ -79,7 +83,7 @@ fn reads_to_note(messages: &[ChatMessage]) -> Vec<(usize, String)> {
                 paths.insert(&tc.id, path);
             }
         }
-        let Some(text) = m.content.as_ref().filter(|t| m.role == "tool" && i < last && t.len() > MIN_CHARS && t.starts_with("Archivo: ")) else { continue };
+        let Some(text) = m.content.as_ref().filter(|t| m.role == "tool" && i < last && t.len() > MIN_CHARS && (t.starts_with("Archivo: ") || is_web_page(t))) else { continue };
         if let Some(path) = m.tool_call_id.as_deref().and_then(|id| paths.get(id)) {
             // Releído: basta con anotar la última vez
             found.retain(|(j, p)| p != path || messages[*j].content.as_ref() != Some(text));
@@ -87,6 +91,16 @@ fn reads_to_note(messages: &[ChatMessage]) -> Vec<(usize, String)> {
         }
     }
     found
+}
+
+fn is_web_page(text: &str) -> bool {
+    text.strip_prefix(UNTRUSTED_BANNER).is_some_and(|t| t.trim_start().starts_with("[Fuente: "))
+}
+
+/// Una página web con sus líneas numeradas como las de un archivo, para poder señalarlas.
+fn numbered_page(text: &str) -> String {
+    let body = text.lines().skip(1).filter(|l| !l.trim().is_empty());
+    body.enumerate().map(|(i, l)| if i == 0 { format!("{}\n", l) } else { format!("{} | {}\n", i, l) }).collect()
 }
 
 /// Copia del resultado de `read_file` las líneas cuyos números señaló el modelo. Los números los pone
@@ -228,6 +242,8 @@ pub struct AgentRunner<'a> {
     pub loop_guard: LoopGuard,
     /// Ya se le dijo que copie en vez de reescribir: se dice una vez.
     told_to_copy: bool,
+    /// Avisos dados de que los documentos se abren con `read_file`.
+    document_hints: u8,
     /// Fuentes que el encargo obliga a leer antes de escribir.
     pub sources: Option<&'a SourceGate>,
     /// Modelo capaz: trabaja por su cuenta, sin los frenos pensados para modelos pequeños.
@@ -277,6 +293,7 @@ impl<'a> AgentRunner<'a> {
             allowed,
             loop_guard: LoopGuard::new(2),
             told_to_copy: false,
+            document_hints: 0,
             sources: None,
             direct: false,
             known_files: HashSet::new(),
@@ -363,6 +380,8 @@ impl<'a> AgentRunner<'a> {
         let mut kept = 0;
         for (i, path) in reads.into_iter().rev().take(MAX_READS) {
             let Some(read) = messages[i].content.clone() else { continue };
+            let web = is_web_page(&read);
+            let read = if web { numbered_page(&read) } else { read };
             let ask = [
                 ChatMessage::system(NOTES_SYSTEM),
                 ChatMessage::user(format!(
@@ -379,7 +398,12 @@ impl<'a> AgentRunner<'a> {
                 extra_body: extra.clone(),
             });
             let Ok(Ok(r)) = tokio::time::timeout(std::time::Duration::from_secs(180), call).await else { break };
-            let lines = quoted_lines(&r.content, &read, &path);
+            let mut lines = quoted_lines(&r.content, &read, &path);
+            if web && lines.is_empty() {
+                // Haberla leído en vano también es un resultado: sin esto se vuelve a abrir una y otra vez
+                let part = read.lines().next().and_then(|h| h.split(" | ").nth(2)).unwrap_or("").trim_end_matches(']');
+                lines.push(format!("{}{} ({}) — ya leída: no dice nada útil para la tarea", FACT_LINE, path, part));
+            }
             if !lines.is_empty() {
                 kept += lines.len().min(12);
                 messages[i].content = Some(format!("{} {}\n{}", NOTED, path, lines.join("\n")));
@@ -523,6 +547,15 @@ impl<'a> AgentRunner<'a> {
             fixed.function.name = "read_file".into();
             fixed.function.arguments = serde_json::json!({ "path": path }).to_string();
         }
+        // Y al revés: una dirección de internet no es un archivo
+        let remote = (name == "read_file" && self.allowed.iter().any(|t| t == "web_rag"))
+            .then(|| serde_json::from_str::<Value>(&fixed.function.arguments).ok()?["path"].as_str().map(str::to_string))
+            .flatten()
+            .filter(|p| p.starts_with("https://") || p.starts_with("http://"));
+        if let Some(url) = &remote {
+            fixed.function.name = "web_rag".into();
+            fixed.function.arguments = serde_json::json!({ "url": url }).to_string();
+        }
         let tc = &fixed;
         let name = tc.function.name.as_str();
         if let Some(msg) = self.sources.filter(|_| name != "copy_code").and_then(|s| s.check_write(name, &tc.function.arguments, &self.allowed, self.direct)) {
@@ -634,9 +667,15 @@ impl<'a> AgentRunner<'a> {
         if let Some(path) = local {
             out.text.push_str(&format!("\n\n[NOTA]: `{}` es un archivo del proyecto y se abrió con `read_file`; `web_rag` es solo para internet.", path));
         }
+        if remote.is_some() {
+            out.text.push_str("\n\n[NOTA]: es una dirección de internet y se abrió con `web_rag`; `read_file` es solo para archivos.");
+        }
         if let Some(from) = retyped.filter(|_| out.ok && !self.told_to_copy) {
             self.told_to_copy = true;
             out.text.push_str(&format!("\n\n[CONSEJO]: gran parte de esto ya estaba en {}. Para lo que falte, `copy_code` lo copia exacto sin reescribirlo.", from));
+        }
+        if let Some(hint) = self.document_hint(name, &tc.function.arguments, &out.text) {
+            out.text.push_str(hint);
         }
         if out.ok && name != "web_rag" && !is_edit_tool(name) {
             web_pages::note_given(&out.text);
@@ -657,6 +696,26 @@ impl<'a> AgentRunner<'a> {
             preview: out.text.chars().take(600).collect(),
         });
         out
+    }
+
+    /// Los modelos suelen abrir los documentos con un programa de Python, que puede no estar o mirar solo la
+    /// primera hoja. Se dice al verlos en la carpeta y, si aun así van a hacerlo, otra vez. Nunca más.
+    fn document_hint(&mut self, tool: &str, raw_args: &str, out: &str) -> Option<&'static str> {
+        static R: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\.(docx|xlsx|xlsm|xls|pptx|pdf|ods|odt)\b").unwrap());
+        static LIBS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(openpyxl|xlrd|read_excel|docx2txt|pypdf2?|pdfplumber|pdftotext|import docx|from docx|from pptx)\b").unwrap());
+        if tool == "read_file" && R.is_match(raw_args) {
+            self.document_hints = 2;
+        }
+        let due = match tool {
+            "list_files" | "find_files" => self.document_hints == 0 && R.is_match(out),
+            "shell_exec" | "write_file" => self.document_hints < 2 && LIBS.is_match(raw_args),
+            _ => false,
+        };
+        if !due || !self.allowed.iter().any(|t| t == "read_file") {
+            return None;
+        }
+        self.document_hints = if tool.ends_with("_files") { 1 } else { 2 };
+        Some("\n[CONSEJO]: `read_file` abre directamente Word, Excel, PowerPoint y PDF, con todas sus hojas y páginas; no hace falta un programa para leerlos.")
     }
 
     /// Enlaces que un documento recién escrito da como fuente sin que nadie los abriera.
@@ -889,6 +948,19 @@ mod tests {
         }
         let memory = msgs[2].content.clone().unwrap();
         assert!((1..=2).all(|n| memory.matches(&format!("- DATO d/{n}.md:60 — Causa confirmada: fallo {n}.")).count() == 1), "{memory}");
+
+        // Lo leído en internet se conserva igual, y también que una página no servía
+        let page = format!("{}\n[Fuente: https://a.dev/uso | HTTP 200 | parte 1/1]\n\n# Uso\n{}\n`init`, `run`, `hint`", UNTRUSTED_BANNER, "relleno\n".repeat(400));
+        let mut web = vec![ChatMessage::system("s"), ChatMessage::user("u")];
+        for id in ["1", "2"] {
+            web.extend(step(id, "web_rag", "", page.clone()));
+            let args = serde_json::json!({ "url": "https://a.dev/uso" }).to_string();
+            let n = web.len() - 2;
+            web[n].tool_calls.as_mut().unwrap()[0].function.arguments = args;
+        }
+        assert_eq!(reads_to_note(&web), [(3, "https://a.dev/uso".to_string())]);
+        let l = quoted_lines("402", &numbered_page(&page), "https://a.dev/uso");
+        assert_eq!(l, ["- DATO https://a.dev/uso:402 — `init`, `run`, `hint`"]);
 
         // Un archivo que después cambió no necesita apuntes
         let mut edited = vec![ChatMessage::system("s"), ChatMessage::user("u")];

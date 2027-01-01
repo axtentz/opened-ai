@@ -1182,3 +1182,35 @@ async fn a_link_nobody_opened_is_told_to_the_writer_the_manager_and_the_user() {
     assert!(noted(&reqs[5].to_string()) && noted(&sum.final_response), "{}", sum.final_response);
     let _ = std::fs::remove_dir_all(&ws);
 }
+
+#[tokio::test]
+async fn documents_are_opened_with_read_file_and_web_addresses_with_web_rag() {
+    let site = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let page = format!("http://{}/", site.local_addr().unwrap());
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = site.accept().await {
+            let _ = s.read(&mut [0u8; 4096]).await;
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\nconnection: close\r\n\r\ndato de la web").await;
+        }
+    });
+    let (url, mock) = start_mock(vec![
+        sse_tool_call("delegate_subagent", json!({ "agent_name": "dev", "task_brief": "resume el contrato" })),
+        sse_tool_call("list_files", json!({})),
+        sse_tool_call("list_files", json!({ "max_depth": 2 })),
+        sse_tool_call("read_file", json!({ "path": page })),
+        sse_text("listo"),
+        sse_text("listo"),
+    ])
+    .await;
+    let ws = tmp_ws("documentos-aviso");
+    std::fs::write(ws.join("contrato.docx"), crate::tools::documents::tests::docx("<w:p/>")).unwrap();
+    let mut cfg = config(&url, &DEV.replace("write_file", "web_rag, list_files, write_file"));
+    cfg.permissions.allowed_private_hosts = vec!["127.0.0.1".into()];
+    let client = LlamaClient::new(cfg.server.clone()).unwrap();
+    run_orchestrator(&client, &cfg, &ws, "resume el contrato").await.unwrap();
+    let reqs = mock.requests.lock().unwrap();
+    assert!(reqs[2].to_string().contains("abre directamente Word"), "{}", reqs[2]);
+    assert_eq!(reqs[4].to_string().matches("abre directamente Word").count(), 1, "se dice una vez");
+    assert!(reqs[4].to_string().contains("dato de la web") && reqs[4].to_string().contains("se abrió con `web_rag`"), "{}", reqs[4]);
+    let _ = std::fs::remove_dir_all(&ws);
+}
