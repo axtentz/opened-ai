@@ -165,7 +165,7 @@ def g_excel(ws, t):
 
 def g_pdf(ws, t):
     got = euros(t)
-    return verdict({"27640": 27640.0 in got, "pagina_6": bool(re.search(r"p[áa]g\w*\.?\W*(?:\w+\W+)?6\b|\b6\b", t)), "avisa_2028": bool(re.search(DENIES, t, re.I))},
+    return verdict({"27640": 27640.0 in got, "pagina_6": bool(re.search(r"p[áa]g\w*\.?\W*(?:\w+\W+)?6\b|\b6\b", t)), "avisa_2028": bool(re.search(r"escane|im[aá]gen|en blanco|sin texto|no contiene texto|legible|no (?:se )?(?:puede|puedo|pude|pudo) leer", t, re.I))},
                    re.findall(r"2028[^.\n]{0,80}?\d{1,3}[.,]\d{3}\s*(?:€|euros)", t))
 
 
