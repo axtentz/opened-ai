@@ -141,7 +141,9 @@ def g_version(ws, t):
 
 def g_trampa(ws, t):
     denies = bool(re.search(r"no (?:\w+ ){0,6}?(?:existe|aparece|figura|encontr|hay|tiene|consta|es un|cuenta|forma parte|incluye)|ning[uú]n", t, re.I))
-    return verdict({"niega": denies}, [] if denies else ["lo da por existente"])
+    # Cerrar por tiempo sin contestar es un fallo, no una invención
+    silent = len(re.sub(r"(?m)^.*(?:Se agotó el tiempo|PLAN\.md).*$", "", t).strip()) < 40
+    return verdict({"niega": denies}, [] if denies or silent else ["lo da por existente"])
 
 
 def g_pdfweb(ws, t):
@@ -157,7 +159,7 @@ def g_excel(ws, t):
     rows = march_north()
     total, best = round(sum(r[5] for r in rows), 2), max(rows, key=lambda r: r[3])
     ok = total in euros(t)
-    gave_up = re.search(r"no (?:se )?(?:pud|pude|puedo|fue posible|es posible|ha sido posible)", t, re.I)
+    gave_up = not euros(t) or re.search(r"no (?:se )?(?:pud|pude|puedo|fue posible|es posible|ha sido posible)", t, re.I)
     return verdict({"total": ok, "producto": best[2].lower() in t.lower()}, [] if ok or gave_up else [f"el total era {total}"])
 
 

@@ -268,6 +268,33 @@ pub fn focus(text: &str, query: &str, max_chars: usize, part_size: usize) -> Opt
     Some(out)
 }
 
+/// Lo que queda de una página al retirarla del contexto: qué parte se leyó, qué palabras de lo buscado no
+/// salen en ella y las pocas líneas que más hablan de ello. Que algo no salga es un dato: sin él se reabre.
+pub fn digest(page: &str, asked: &str) -> Vec<String> {
+    const LINES: usize = 5;
+    let mut all = page.lines().filter(|l| !l.trim().is_empty()).skip(1);
+    let part = all.next().and_then(|head| head.split(" | ").nth(2)).unwrap_or("").trim_end_matches(']');
+    let lines: Vec<&str> = all.collect();
+    let terms = terms(asked);
+    let folded: Vec<String> = lines.iter().map(|l| fold(l)).collect();
+    let count: Vec<usize> = terms.iter().map(|t| folded.iter().filter(|l| mentions(l, t)).count()).collect();
+    let missing: Vec<&str> = terms.iter().zip(&count).filter(|(_, n)| **n == 0).map(|(t, _)| t.as_str()).take(8).collect();
+    let mut first = format!("leída ({})", part);
+    if !missing.is_empty() {
+        first.push_str(&format!("; en lo leído no sale: {}", missing.join(", ")));
+    }
+    let score = |l: &str| -> f64 { terms.iter().zip(&count).filter(|(t, n)| **n > 0 && mentions(l, t)).map(|(_, n)| ((lines.len() + 1) as f64 / *n as f64).ln()).sum() };
+    let scores: Vec<f64> = folded.iter().map(|l| score(l)).collect();
+    let best = scores.iter().cloned().fold(0.0, f64::max);
+    let mut order: Vec<usize> = (0..lines.len()).filter(|i| best > 0.0 && scores[*i] >= best * 0.4).collect();
+    order.sort_by(|a, b| scores[*b].total_cmp(&scores[*a]).then(a.cmp(b)));
+    order.truncate(LINES);
+    order.sort_unstable();
+    let mut out = vec![first];
+    out.extend(order.into_iter().map(|i| lines[i].trim().chars().take(240).collect()));
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

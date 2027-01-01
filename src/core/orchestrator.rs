@@ -591,6 +591,9 @@ pub async fn run_orchestrator_with_session(
         extra_body: mgr_cfg.effective_extra_body(),
     };
 
+    let last_params = LlmParams { tools: None, extra_body: params.extra_body.clone(), ..params };
+    let mut insisted = false;
+
     let mut total_ephemeral_tokens_saved = 0usize;
     let mut subagents_invoked = 0usize;
     let mut manager_prompt_tokens = 0usize;
@@ -644,7 +647,7 @@ pub async fn run_orchestrator_with_session(
         let turn_tag = if unlimited { format!("{}", step) } else { format!("{}/{}", step, mgr_cfg.max_iterations) };
         tui_hud::set_activity(format!("👔 Pensando • Turno {}", turn_tag));
 
-        let mut resp = runner.call_llm(&mut session.messages, &params).await?;
+        let mut resp = runner.call_llm(&mut session.messages, if insisted { &last_params } else { &params }).await?;
         manager_prompt_tokens = resp.prompt_tokens + resp.completion_tokens;
         if resp.tokens_per_sec > 0.0 {
             speed_samples.push(resp.tokens_per_sec);
@@ -661,6 +664,12 @@ pub async fn run_orchestrator_with_session(
             tool_calls.clear();
         }
         if closing.is_some() {
+            // Pidió otra herramienta en vez de responder: sin ellas delante, solo puede escribir la respuesta
+            if !insisted && resp.content.trim().is_empty() {
+                insisted = true;
+                session.messages.push(ChatMessage::user("Ya no hay herramientas. Escribe ahora la respuesta con lo que has visto hasta aquí. Si algo no apareció, di que no lo encontraste y dónde miraste.".to_string()));
+                continue;
+            }
             tool_calls.clear();
         }
 

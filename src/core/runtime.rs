@@ -97,10 +97,20 @@ fn is_web_page(text: &str) -> bool {
     text.strip_prefix(UNTRUSTED_BANNER).is_some_and(|t| t.trim_start().starts_with("[Fuente: "))
 }
 
-/// Una página web con sus líneas numeradas como las de un archivo, para poder señalarlas.
-fn numbered_page(text: &str) -> String {
-    let body = text.lines().skip(1).filter(|l| !l.trim().is_empty());
-    body.enumerate().map(|(i, l)| if i == 0 { format!("{}\n", l) } else { format!("{} | {}\n", i, l) }).collect()
+/// Resume cada página web con lo que dice, y lo que no dice, de lo que se ha buscado. Lo hace el programa:
+/// preguntárselo al modelo cuesta releer la página entera, medio minuto o más en un equipo modesto.
+fn digest_pages(messages: &mut [ChatMessage], reads: &mut Vec<(usize, String)>, request: &str) -> usize {
+    let args = messages.iter().flat_map(|m| m.tool_calls.iter().flatten()).filter(|t| t.function.name == "web_rag");
+    let asked: Vec<String> = args.filter_map(|t| serde_json::from_str::<Value>(&t.function.arguments).ok()?["query"].as_str().map(str::to_string)).collect();
+    let asked = if asked.is_empty() { request.to_string() } else { asked.join(" ") };
+    let before = reads.len();
+    reads.retain(|(i, url)| {
+        let Some(text) = messages[*i].content.as_deref().filter(|t| is_web_page(t)) else { return true };
+        let facts: Vec<String> = web_pages::digest(text, &asked).iter().map(|l| format!("{}{} — {}", FACT_LINE, url, l)).collect();
+        messages[*i].content = Some(format!("{} {}\n{}", NOTED, url, facts.join("\n")));
+        false
+    });
+    before - reads.len()
 }
 
 /// Copia del resultado de `read_file` las líneas cuyos números señaló el modelo. Los números los pone
@@ -366,12 +376,16 @@ impl<'a> AgentRunner<'a> {
     /// las conserva. Sin esto lo leído se olvida, y se relee sin fin o se rellena con invenciones.
     pub async fn note_reads(&mut self, messages: &mut [ChatMessage], p: &LlmParams<'_>) {
         const MAX_READS: usize = 6;
-        let reads = reads_to_note(messages);
+        let mut reads = reads_to_note(messages);
+        let goal = messages.iter().skip(1).find(|m| m.role == "user").and_then(|m| m.content.clone()).unwrap_or_default();
+        let pages = digest_pages(messages, &mut reads, &goal);
+        if pages > 0 {
+            tui_hud::push_notice(self.depth, false, &format!("📝 @{}: anotado lo útil de {} página(s) web antes de aliviar el contexto", self.agent, pages));
+        }
         if reads.is_empty() || self.sources.is_some_and(|s| s.time_is_up()) {
             return;
         }
-        let request = messages.iter().skip(1).find(|m| m.role == "user").and_then(|m| m.content.clone()).unwrap_or_default();
-        let request: String = request.chars().take(3000).collect();
+        let request: String = goal.chars().take(3000).collect();
         // Señalar líneas no necesita pensar, y pensarlo gastaría la respuesta entera
         let mut extra = p.extra_body.clone();
         if let Some(kwargs) = extra.as_mut().and_then(|e| e.get_mut("chat_template_kwargs")).filter(|k| k.is_object()) {
@@ -380,8 +394,6 @@ impl<'a> AgentRunner<'a> {
         let mut kept = 0;
         for (i, path) in reads.into_iter().rev().take(MAX_READS) {
             let Some(read) = messages[i].content.clone() else { continue };
-            let web = is_web_page(&read);
-            let read = if web { numbered_page(&read) } else { read };
             let ask = [
                 ChatMessage::system(NOTES_SYSTEM),
                 ChatMessage::user(format!(
@@ -398,12 +410,7 @@ impl<'a> AgentRunner<'a> {
                 extra_body: extra.clone(),
             });
             let Ok(Ok(r)) = tokio::time::timeout(std::time::Duration::from_secs(180), call).await else { break };
-            let mut lines = quoted_lines(&r.content, &read, &path);
-            if web && lines.is_empty() {
-                // Haberla leído en vano también es un resultado: sin esto se vuelve a abrir una y otra vez
-                let part = read.lines().next().and_then(|h| h.split(" | ").nth(2)).unwrap_or("").trim_end_matches(']');
-                lines.push(format!("{}{} ({}) — ya leída: no dice nada útil para la tarea", FACT_LINE, path, part));
-            }
+            let lines = quoted_lines(&r.content, &read, &path);
             if !lines.is_empty() {
                 kept += lines.len().min(12);
                 messages[i].content = Some(format!("{} {}\n{}", NOTED, path, lines.join("\n")));
@@ -959,8 +966,11 @@ mod tests {
             web[n].tool_calls.as_mut().unwrap()[0].function.arguments = args;
         }
         assert_eq!(reads_to_note(&web), [(3, "https://a.dev/uso".to_string())]);
-        let l = quoted_lines("402", &numbered_page(&page), "https://a.dev/uso");
-        assert_eq!(l, ["- DATO https://a.dev/uso:402 — `init`, `run`, `hint`"]);
+        let mut reads = reads_to_note(&web);
+        assert_eq!(digest_pages(&mut web, &mut reads, "rustlings export: qué hace hint"), 1);
+        let noted = web[3].content.clone().unwrap();
+        assert!(reads.is_empty() && noted.contains("- DATO https://a.dev/uso — `init`, `run`, `hint`"), "{noted}");
+        assert!(noted.contains("leída (parte 1/1); en lo leído no sale: ") && noted.contains("export") && noted.len() < 400, "{noted}");
 
         // Un archivo que después cambió no necesita apuntes
         let mut edited = vec![ChatMessage::system("s"), ChatMessage::user("u")];

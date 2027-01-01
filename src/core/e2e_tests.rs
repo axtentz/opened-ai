@@ -1214,3 +1214,21 @@ async fn documents_are_opened_with_read_file_and_web_addresses_with_web_rag() {
     assert!(reqs[4].to_string().contains("dato de la web") && reqs[4].to_string().contains("se abrió con `web_rag`"), "{}", reqs[4]);
     let _ = std::fs::remove_dir_all(&ws);
 }
+
+#[tokio::test]
+async fn asking_for_one_more_tool_at_the_end_still_gives_the_user_an_answer() {
+    let mut script: Vec<_> = (0..7).map(|_| sse_tool_call("read_file", json!({ "path": "a.txt" }))).collect();
+    script.push(sse_text("No aparece en a.txt"));
+    let (url, mock) = start_mock(script).await;
+    let ws = tmp_ws("cierre");
+    std::fs::write(ws.join("a.txt"), "hola").unwrap();
+    let mut cfg = config(&url, DEV);
+    cfg.agents.get_mut("ti_manager").unwrap().max_iterations = 0;
+    let client = LlamaClient::new(cfg.server.clone()).unwrap();
+    let sum = run_orchestrator(&client, &cfg, &ws, "¿qué versión dice a.txt?").await.unwrap();
+    let reqs = mock.requests.lock().unwrap();
+    assert!(!sum.completed && sum.final_response.contains("No aparece en a.txt"), "{} peticiones: {}", reqs.len(), sum.final_response);
+    let last = reqs.last().unwrap();
+    assert!(last["tools"].is_null() && last["messages"].as_array().unwrap().iter().all(|m| m["role"] != "tool" && m["tool_calls"].is_null()), "{}", last);
+    let _ = std::fs::remove_dir_all(&ws);
+}

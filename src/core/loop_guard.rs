@@ -216,7 +216,8 @@ pub fn malformed_tool_call_hint(content: &str, allowed: &[String]) -> Option<Str
     let has_tag = content.contains("<tool_call>")
         || content.contains("</tool_call>")
         || content.contains("<function=")
-        || content.contains("<tool_code>");
+        || content.contains("<tool_code>")
+        || allowed.iter().any(|a| content.contains(&format!("<function>{}", a)));
     let named_tool = re_named_tool_json()
         .captures_iter(content)
         .map(|c| c[1].to_string())

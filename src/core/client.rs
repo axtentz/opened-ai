@@ -375,6 +375,8 @@ impl LlamaClient {
         if let Some(style) = as_text {
             clean_messages = text_tools::as_text(clean_messages, &tools, style);
             text_tools = std::mem::take(&mut tools);
+        } else if tools.is_empty() {
+            clean_messages = text_tools::without_calls(clean_messages);
         }
         let clean_messages = merge_consecutive_users(clean_messages);
         let has_reasoning = clean_messages.iter().any(|m| m.reasoning_content.is_some());

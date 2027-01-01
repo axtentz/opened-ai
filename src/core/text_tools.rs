@@ -4,7 +4,9 @@
 
 use crate::core::client::{ChatMessage, ToolCall};
 use crate::core::loop_guard::{extract_tolerant_tool_calls, parse_json_tool_block};
+use regex::Regex;
 use serde_json::{json, Value};
+use std::sync::LazyLock;
 
 /// Nombre que solo puede aparecer en el prompt si la plantilla incluye las herramientas.
 pub const PROBE: &str = "oai_sonda_de_herramientas";
@@ -99,10 +101,34 @@ pub fn as_text(messages: Vec<ChatMessage>, tools: &[Value], style: Style) -> Vec
     out
 }
 
+/// Historial para pedir solo texto: sin herramientas declaradas, muchas plantillas y servidores no admiten
+/// llamadas ni resultados en los mensajes.
+pub fn without_calls(messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
+    messages
+        .into_iter()
+        .filter_map(|mut m| {
+            m.tool_calls = None;
+            if m.role == "tool" {
+                let name = m.name.take().unwrap_or_default();
+                return Some(ChatMessage::user(format!("[RESULTADO de `{}`]\n{}", name, m.content.unwrap_or_default())));
+            }
+            (m.role != "assistant" || m.content.as_deref().is_some_and(|c| !c.trim().is_empty())).then_some(m)
+        })
+        .collect()
+}
+
+/// Etiquetas de apertura mal escritas pero inequívocas, vistas en FrogMini: `<function>leer</function>` y
+/// `<function=leer</function>`. Solo con el nombre de una herramienta que existe y al principio de una línea.
+fn fix_open_tag(content: &str, known: impl Fn(&str) -> bool) -> String {
+    static R: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^([ \t]*)<function(?:=|>)[ \t]*([A-Za-z0-9_\-]+)[ \t]*</function>").unwrap());
+    R.replace(content, |c: &regex::Captures| if known(&c[2]) { format!("{}<function={}>", &c[1], &c[2]) } else { c[0].to_string() }).into_owned()
+}
+
 /// Primera llamada escrita en la respuesta y el texto que la precede. Lo que sigue se descarta: el modelo
 /// lo escribió sin haber visto el resultado.
 pub fn first_call(content: &str, tools: &[Value]) -> Option<(String, ToolCall)> {
     let known = |name: &str| tools.iter().any(|t| t["function"]["name"] == name);
+    let content = &fix_open_tag(content, known);
     if let Some((before, rest)) = content.split_once("<function=") {
         let one = rest.find("</function>").map_or(rest.len(), |end| end + "</function>".len());
         let call = extract_tolerant_tool_calls(&format!("<function={}", &rest[..one]), &[], &[]).into_iter().next();
@@ -189,6 +215,11 @@ mod tests {
         assert!(sent[0].content.as_ref().unwrap().contains("<parameter=parametro_1>") && !sent[0].content.as_ref().unwrap().contains("```json"));
         assert_eq!(first_call(sent[2].content.as_ref().unwrap(), &tools()).unwrap().1.function.arguments, call.function.arguments);
         assert!(first_call("<function=borrar_todo>\n</function>", &tools()).is_none());
+        for broken in ["<function=read_file</function>\n<parameter=path>b.js</parameter>\n</function>", "<function>read_file</function>\n<parameter=path>b.js</parameter>\n</function>"] {
+            assert_eq!(first_call(broken, &tools()).unwrap().1.function.arguments, r#"{"path":"b.js"}"#, "{broken}");
+        }
+        assert_eq!(first_call("<function>read_file</function>\n</function>", &tools()).unwrap().1.function.arguments, "{}");
+        assert!(first_call("La etiqueta <function>read_file</function> no va aquí", &tools()).is_none());
         assert!(first_call("<function=write_file>\n<parameter=path>a.js", &tools()).is_none(), "una llamada cortada no se ejecuta");
     }
 
