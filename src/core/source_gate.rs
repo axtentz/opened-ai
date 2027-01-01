@@ -149,7 +149,7 @@ fn resolve_source(workspace: &Path, cited: &str) -> Option<String> {
 
 /// `true` si parece la ruta de un archivo y no el nombre de una tecnología (`Node.js`) o un dominio.
 fn looks_like_path(cited: &str) -> bool {
-    const PLAIN: &[&str] = &["md", "txt", "json", "jsonl", "csv", "tsv", "yaml", "yml", "toml", "xml", "html", "css", "sql", "log", "ini", "rs", "py", "ts", "tsx", "go", "java", "cs", "sh", "ps1"];
+    const PLAIN: &[&str] = &["md", "txt", "json", "jsonl", "csv", "tsv", "yaml", "yml", "toml", "xml", "html", "css", "sql", "log", "ini", "rs", "py", "ts", "tsx", "go", "java", "cs", "sh", "ps1", "docx", "xlsx", "xls", "pptx", "pdf", "odt", "ods", "odp", "ipynb"];
     const CODE: &[&str] = &["js", "jsx", "mjs", "c", "h", "cpp", "php", "rb", "vue", "svelte"];
     let ext = cited.rsplit_once('.').map(|(_, e)| e.to_lowercase()).unwrap_or_default();
     PLAIN.contains(&ext.as_str()) || (CODE.contains(&ext.as_str()) && cited.contains(['/', '\\']))
@@ -351,7 +351,7 @@ impl SourceGate {
     /// Bytes de los archivos que la petición manda leer.
     pub fn cited_bytes(&self, workspace: &Path) -> u64 {
         let st = self.state.lock().unwrap();
-        st.sources.iter().filter_map(|s| std::fs::metadata(workspace.join(&s.path)).ok()).map(|m| m.len()).sum()
+        st.sources.iter().filter_map(|s| crate::tools::text_bytes(&workspace.join(&s.path))).sum()
     }
 
     /// Fuentes citadas con un nombre que no existe tal cual en el workspace.

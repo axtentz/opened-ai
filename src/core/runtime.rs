@@ -534,6 +534,11 @@ impl<'a> AgentRunner<'a> {
             return ToolOutput { text: msg, ok: false, mutated: false };
         }
         let file = tool_file(self.workspace, &tc.function.arguments);
+        // Antes que los demás avisos: ninguno de ellos haría válida esta escritura
+        let target = serde_json::from_str::<Value>(&tc.function.arguments).ok().filter(|_| is_edit_tool(name));
+        if let Some(text) = target.as_ref().and_then(|a| a["path"].as_str()).and_then(crate::tools::documents::not_writable) {
+            return ToolOutput { text, ok: false, mutated: false };
+        }
         if let Some(msg) = self.blind_overwrite(name, file.as_deref()) {
             tui_hud::push_notice(self.depth, true, &format!("⚠️ @{} iba a sobrescribir un archivo sin leerlo.", self.agent));
             return ToolOutput { text: msg, ok: false, mutated: false };

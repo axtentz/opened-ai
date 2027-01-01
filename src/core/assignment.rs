@@ -102,7 +102,7 @@ impl Assignment {
         for file in seen.iter().filter(|f| f.is_file()) {
             let rel = relative(workspace, file);
             let name = file.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
-            let text = wanted.contains(&name).then(|| fsutil::read_text(file).ok()).flatten().map(|t| t.content);
+            let text = wanted.contains(&name).then(|| crate::tools::text_of(file).ok()).flatten().map(|(t, _)| t);
             match text.filter(|t| !t.is_empty() && t.len() <= room) {
                 Some(t) => {
                     room -= t.len();

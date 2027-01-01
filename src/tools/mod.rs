@@ -9,6 +9,7 @@ pub mod page_check;
 pub mod proc;
 pub mod static_server;
 pub mod vision_cdp;
+pub mod documents;
 mod web_fetch;
 pub mod web_pages;
 pub mod web_rag;
@@ -207,7 +208,7 @@ pub fn get_tools_schema(allowed_tools: &[String]) -> Vec<Value> {
                 "type": "function",
                 "function": {
                     "name": "read_file",
-                    "description": "Lee un archivo con números de línea en un rango acotado.",
+                    "description": "Lee un archivo con números de línea, por tramos. También Word, Excel, PowerPoint, PDF y Jupyter.",
                     "parameters": {
                         "type": "object",
                         "properties": {
@@ -548,6 +549,9 @@ pub async fn execute_tool(ctx: &ToolCtx<'_>, tool_name: &str, raw_args: &str) ->
         Ok(fixed) => serde_json::from_str(&fixed).unwrap_or_else(|_| json!({})),
         Err(e) => return ToolOutput::err(e),
     };
+    if let Some(why) = args["path"].as_str().filter(|_| is_edit_tool(tool_name)).and_then(documents::not_writable) {
+        return ToolOutput::err(why);
+    }
     let max_chars = ctx.config.context_budget.max_shell_output_chars;
 
     match tool_name {
@@ -932,9 +936,25 @@ fn ending(content: &str) -> String {
     flat[flat.len().saturating_sub(60)..].iter().collect::<String>().replace(['\n', '\r'], "⏎")
 }
 
+/// Texto de un archivo y, si es un documento de oficina, qué es y cómo está repartido.
+pub fn text_of(path: &Path) -> Result<(String, Option<String>), String> {
+    if documents::Kind::of(&path.to_string_lossy()).is_some() {
+        return documents::read(path).map(|d| (d.text.clone(), Some(d.outline())));
+    }
+    fsutil::read_text(path).map(|t| (t.content, None)).map_err(|e| e.to_string())
+}
+
+/// Lo que ocupa al leerlo: un Word con fotos pesa megas y puede tener una página de texto.
+pub fn text_bytes(path: &Path) -> Option<u64> {
+    if documents::Kind::of(&path.to_string_lossy()).is_some() {
+        return documents::read(path).ok().map(|d| d.text.len() as u64);
+    }
+    fs::metadata(path).ok().map(|m| m.len())
+}
+
 fn read_file_numbered(file_path: &Path, rel: &str, start: usize, end_req: usize, limits: &ReadLimits) -> String {
-    let text = match fsutil::read_text(file_path) {
-        Ok(t) => t.content,
+    let (text, about) = match text_of(file_path) {
+        Ok(t) => t,
         Err(e) => return format!("[ERROR leyendo {}]: {}", rel, e),
     };
     let lines: Vec<&str> = text.lines().collect();
@@ -945,6 +965,10 @@ fn read_file_numbered(file_path: &Path, rel: &str, start: usize, end_req: usize,
     let s_idx = (start - 1).min(total.saturating_sub(1));
     let e_idx = end_req.max(s_idx + 1).min(total);
     let mut out = format!("Archivo: {} (Mostrando líneas {}..{} de {})\n", rel, s_idx + 1, e_idx, total);
+    if let Some(about) = about {
+        out.push_str(&about);
+        out.push('\n');
+    }
     for (k, line) in lines[s_idx..e_idx].iter().enumerate() {
         let shown: String = if line.chars().count() > limits.line_chars {
             let head: String = line.chars().take(limits.line_chars).collect();
@@ -1005,21 +1029,43 @@ fn search_files(workspace: &Path, root: &Path, re: &Regex, glob: &str, query: &s
     const MAX_FILE_BYTES: u64 = 1_500_000;
     let mut matches = Vec::new();
     let mut too_big: Vec<String> = Vec::new();
+    // Convertir una carpeta llena de documentos puede tardar: lo que no dé tiempo se dice
+    const DOCUMENTS_TIME: std::time::Duration = std::time::Duration::from_secs(6);
+    let mut converting = std::time::Duration::ZERO;
+    let mut unread: Vec<String> = Vec::new();
     let (mut total, mut files) = (0usize, 0usize);
     for path in walk_files(root, 25) {
         let rel = sandbox::display_rel(workspace, &path);
         if !glob.is_empty() && !glob_matches(glob, &rel) {
             continue;
         }
-        if fs::metadata(&path).map(|m| m.len() > MAX_FILE_BYTES).unwrap_or(true) {
-            too_big.push(rel);
-            continue;
-        }
-        let Ok(bytes) = fs::read(&path) else { continue };
-        if fsutil::is_probably_binary(&bytes) {
-            continue;
-        }
-        let content = String::from_utf8_lossy(&bytes);
+        let (bytes, doc);
+        let content = if documents::Kind::of(&rel).is_some() {
+            if converting >= DOCUMENTS_TIME && !documents::is_ready(&path) {
+                unread.push(rel);
+                continue;
+            }
+            let t0 = std::time::Instant::now();
+            let read = documents::read(&path);
+            converting += t0.elapsed();
+            let Ok(d) = read else {
+                unread.push(rel);
+                continue;
+            };
+            doc = d;
+            std::borrow::Cow::Borrowed(doc.text.as_str())
+        } else {
+            if fs::metadata(&path).map(|m| m.len() > MAX_FILE_BYTES).unwrap_or(true) {
+                too_big.push(rel);
+                continue;
+            }
+            let Ok(b) = fs::read(&path) else { continue };
+            if fsutil::is_probably_binary(&b) {
+                continue;
+            }
+            bytes = b;
+            String::from_utf8_lossy(&bytes)
+        };
         let before = total;
         for (idx, line) in content.lines().enumerate() {
             if re.is_match(line) {
@@ -1050,6 +1096,10 @@ fn search_files(workspace: &Path, root: &Path, re: &Regex, glob: &str, query: &s
     if !too_big.is_empty() {
         let names: Vec<&str> = too_big.iter().take(3).map(String::as_str).collect();
         out.push_str(&format!("\n[No se buscó en {} archivo(s) de más de 1,5 MB: {}]", too_big.len(), names.join(", ")));
+    }
+    if !unread.is_empty() {
+        let names: Vec<&str> = unread.iter().take(3).map(String::as_str).collect();
+        out.push_str(&format!("\n[No se buscó en {} documento(s), ilegibles o sin tiempo: {}. Acota con `glob` o ábrelos con `read_file`]", unread.len(), names.join(", ")));
     }
     out
 }
@@ -1586,6 +1636,37 @@ mod tests {
             let out = execute_tool(&ctx, "vision_inspect", &args).await;
             assert!(!out.ok, "{} → {}", target, out.text);
         }
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn documents_are_read_and_searched_but_never_overwritten_with_text() {
+        let ws = tmp("documentos");
+        let cfg = test_config();
+        let bytes = documents::tests::docx("<w:p><w:r><w:t>El proveedor es Riegos del Valle</w:t></w:r></w:p>");
+        fs::write(ws.join("contrato.docx"), &bytes).unwrap();
+        fs::write(ws.join("roto.pdf"), "%PDF-1.4 basura").unwrap();
+        fs::write(ws.join("nota.txt"), "sin relación").unwrap();
+        let allowed = all();
+        let ctx = ToolCtx { workspace: &ws, config: &cfg, agent: "a", allowed: &allowed };
+        let out = execute_tool(&ctx, "read_file", r#"{"path":"contrato.docx"}"#).await;
+        assert!(out.ok && out.text.contains("[Word") && out.text.contains("   1 | El proveedor es Riegos"), "{}", out.text);
+        let out = execute_tool(&ctx, "search_code", r#"{"query":"proveedor"}"#).await.text;
+        assert!(out.contains("contrato.docx:1: El proveedor") && out.contains("No se buscó en 1 documento(s)") && out.contains("roto.pdf"), "{}", out);
+        // Un documento ilegible puede contenerlo: no se afirma que falte
+        assert!(!absent_from_project(&ws, "Aspersor"));
+        for (tool, args) in [
+            ("write_file", r#"{"path":"contrato.docx","content":"texto"}"#),
+            ("append_file", r#"{"path":"contrato.docx","content":"texto"}"#),
+            ("apply_diff", r#"{"path":"contrato.docx","search":"Valle","replace":"Monte"}"#),
+            ("write_file", r#"{"path":"nuevo.xlsx","content":"a,b"}"#),
+            ("copy_code", r#"{"path":"nuevo.pdf","from":["nota.txt"]}"#),
+        ] {
+            let out = execute_tool(&ctx, tool, args).await;
+            assert!(!out.ok && out.text.contains("[ERROR FORMATO]"), "{}: {}", tool, out.text);
+        }
+        assert_eq!(fs::read(ws.join("contrato.docx")).unwrap(), bytes);
+        assert!(!ws.join("nuevo.xlsx").exists() && !ws.join("nuevo.pdf").exists());
         let _ = fs::remove_dir_all(&ws);
     }
 

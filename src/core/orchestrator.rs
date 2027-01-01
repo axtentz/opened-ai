@@ -316,7 +316,7 @@ impl OwnWork {
         let cost = if tool == "web_rag" {
             usize::MAX
         } else {
-            let size = args["path"].as_str().and_then(|p| fs::metadata(workspace.join(p)).ok()).map_or(0, |m| m.len() as usize * 10 / 32);
+            let size = args["path"].as_str().and_then(|p| crate::tools::text_bytes(&workspace.join(p))).map_or(0, |n| n as usize * 10 / 32);
             match (args["start_line"].as_u64(), args["end_line"].as_u64()) {
                 (Some(a), Some(b)) if b >= a => size.min((b - a + 1) as usize * 12),
                 _ => size,
