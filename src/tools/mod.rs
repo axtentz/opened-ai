@@ -639,7 +639,9 @@ pub async fn execute_tool(ctx: &ToolCtx<'_>, tool_name: &str, raw_args: &str) ->
             if let Err(e) = sandbox::enforce(sandbox::classify_write(), ctx.approval(tool_name, &rel)).await {
                 return ToolOutput::err(e);
             }
-            let bytes = match fsutil::read_text(&file_path) {
+            let existing = fsutil::read_text(&file_path);
+            let note = existing.as_ref().map_or("", |o| fsutil::encoding_note(o, content));
+            let bytes = match existing {
                 Ok(orig) if tool_name == "append_file" => {
                     let sep = if orig.content.is_empty() || orig.content.ends_with('\n') || content.starts_with('\n') { "" } else { "\n" };
                     fsutil::encode_like(&orig, &format!("{}{}{}", orig.content, sep, content.replace("\r\n", "\n")))
@@ -654,12 +656,13 @@ pub async fn execute_tool(ctx: &ToolCtx<'_>, tool_name: &str, raw_args: &str) ->
                 Ok(_) => {
                     let diag = diagnostics::run_post_edit_diagnostics(ctx.workspace, &file_path).await;
                     ToolOutput::ok(format!(
-                        "[OK] {}: {} (el archivo tiene {} líneas, {} bytes; acaba en «{}»)\n{}",
+                        "[OK] {}: {} (el archivo tiene {} líneas, {} bytes; acaba en «{}»){}\n{}",
                         if tool_name == "append_file" { "Texto añadido" } else { "Archivo escrito" },
                         file_path.display(),
-                        String::from_utf8_lossy(&bytes).lines().count(),
+                        fsutil::decode_text(bytes.clone()).map_or(0, |(t, _)| t.lines().count()),
                         bytes.len(),
                         ending(content),
+                        note,
                         diag
                     ))
                     .mutated()
@@ -864,7 +867,7 @@ async fn apply_diff_tool(ctx: &ToolCtx<'_>, args: &Value) -> ToolOutput {
     let rel = ctx.rel(&file_path);
     let original = match fsutil::read_text(&file_path) {
         Ok(t) => t,
-        Err(_) => return ToolOutput::err(format!("[ERROR]: No se pudo abrir {}", file_path.display())),
+        Err(e) => return ToolOutput::err(format!("[ERROR]: No se pudo abrir {}: {}", file_path.display(), e)),
     };
 
     let (updated, kind, count) = match fsutil::apply_search_replace(&original.content, search, replace, replace_all) {
@@ -905,6 +908,7 @@ async fn apply_diff_tool(ctx: &ToolCtx<'_>, args: &Value) -> ToolOutput {
                 (DiffMatch::Exact, n) if n > 1 => format!(" ({} reemplazos)", n),
                 _ => String::new(),
             };
+            let note = note + fsutil::encoding_note(&original, &updated);
             ToolOutput::ok(format!("[OK] Diff aplicado quirúrgicamente en {}{}\n{}", file_path.display(), note, diag)).mutated()
         }
         Err(e) => ToolOutput::err(format!("[ERROR guardando diff en {}]: {}", file_path.display(), e)),
@@ -1039,7 +1043,7 @@ fn search_files(workspace: &Path, root: &Path, re: &Regex, glob: &str, query: &s
         if !glob.is_empty() && !glob_matches(glob, &rel) {
             continue;
         }
-        let (bytes, doc);
+        let doc;
         let content = if documents::Kind::of(&rel).is_some() {
             if converting >= DOCUMENTS_TIME && !documents::is_ready(&path) {
                 unread.push(rel);
@@ -1059,12 +1063,11 @@ fn search_files(workspace: &Path, root: &Path, re: &Regex, glob: &str, query: &s
                 too_big.push(rel);
                 continue;
             }
-            let Ok(b) = fs::read(&path) else { continue };
-            if fsutil::is_probably_binary(&b) {
-                continue;
-            }
-            bytes = b;
-            String::from_utf8_lossy(&bytes)
+            let Ok(bytes) = fs::read(&path) else { continue };
+            // Un byte suelto mal escrito no debe ocultar el archivo: daría un «sin coincidencias» falso
+            let damaged = (!fsutil::is_probably_binary(&bytes) && std::str::from_utf8(&bytes).is_err()).then(|| String::from_utf8_lossy(&bytes).into_owned());
+            let Some(text) = fsutil::decode_text(bytes).ok().map(|(t, _)| t).or(damaged) else { continue };
+            std::borrow::Cow::Owned(text)
         };
         let before = total;
         for (idx, line) in content.lines().enumerate() {
@@ -1716,6 +1719,33 @@ mod tests {
         assert!(out.text.contains("src/lib.rs:2") && out.text.contains("Interpretado como expresión regular"), "{}", out.text);
         let out = execute_tool(&ctx, "search_code", r#"{"query":"^nada.*"}"#).await;
         assert!(out.text.starts_with("Sin coincidencias para '^nada.*'"), "{}", out.text);
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    /// Con FrogMini: `echo … > nota.md` dejó un UTF-16 que luego no se podía leer ni ampliar.
+    #[tokio::test]
+    async fn files_in_windows_encodings_can_be_read_searched_and_extended() {
+        let ws = tmp("enc");
+        let cfg = test_config();
+        let allowed = all();
+        let ctx = ToolCtx { workspace: &ws, config: &cfg, agent: "m", allowed: &allowed };
+        let utf16: Vec<u8> = "\u{feff}Año: 793,25 €\r\n".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        for (name, bytes) in [("a.md", utf16), ("b.md", b"A\xf1o: 793,25 \x80\r\n".to_vec())] {
+            fs::write(ws.join(name), bytes).unwrap();
+            let call = |extra: serde_json::Value| {
+                let mut a = json!({ "path": name });
+                a.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+                a.to_string()
+            };
+            let read = execute_tool(&ctx, "read_file", &call(json!({}))).await.text;
+            assert!(read.contains("Año: 793,25 €"), "{}", read);
+            let added = execute_tool(&ctx, "append_file", &call(json!({ "content": "Señal" }))).await.text;
+            assert!(added.contains("tiene 2 líneas") && !added.contains("UTF-8"), "{}", added);
+            assert!(execute_tool(&ctx, "apply_diff", &call(json!({ "search": "Señal", "replace": "Señal → fin" }))).await.text.contains("UTF-8") == (name == "b.md"));
+            assert_eq!(fsutil::read_text(&ws.join(name)).unwrap().content.trim_end(), "Año: 793,25 €\nSeñal → fin");
+        }
+        let found = execute_tool(&ctx, "search_code", r#"{"query":"Año"}"#).await.text;
+        assert!(found.contains("a.md") && found.contains("b.md"), "{}", found);
         let _ = fs::remove_dir_all(&ws);
     }
 

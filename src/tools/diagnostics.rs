@@ -17,7 +17,7 @@ pub async fn run_post_edit_diagnostics(workspace: &Path, file_path: &Path) -> St
         .unwrap_or("")
         .to_lowercase();
 
-    let raw = match fs::read_to_string(file_path) {
+    let raw = match fs::read(file_path).and_then(crate::tools::fsutil::decode_text).map(|(t, _)| t) {
         Ok(c) => c,
         Err(e) => return format!("⚠️ [Diagnóstico Post-Edición] No se pudo releer el archivo: {}", e),
     };

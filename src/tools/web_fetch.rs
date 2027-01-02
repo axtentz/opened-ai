@@ -202,7 +202,7 @@ pub fn connection_error(e: &reqwest::Error) -> String {
 }
 
 /// Windows-1252 (0x80-0x9F); el resto coincide con ISO-8859-1.
-const CP1252: [char; 32] = [
+pub(crate) const CP1252: [char; 32] = [
     '€', '\u{81}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{8d}', 'Ž', '\u{8f}', '\u{90}', '‘', '’', '“', '”', '•', '–', '—', '˜', '™', 'š',
     '›', 'œ', '\u{9d}', 'ž', 'Ÿ',
 ];

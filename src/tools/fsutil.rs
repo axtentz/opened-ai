@@ -6,6 +6,8 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::tools::web_fetch::CP1252;
+
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Escribe `bytes` en `path` de forma atómica (archivo temporal en el mismo directorio + rename).
@@ -44,6 +46,58 @@ pub struct TextFile {
     pub content: String,
     pub crlf: bool,
     pub bom: bool,
+    pub encoding: Encoding,
+}
+
+/// Codificación del archivo en disco: al guardar se respeta.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Encoding {
+    Utf8,
+    /// `true`: little-endian, lo que escribe `>` en Windows PowerShell.
+    Utf16(bool),
+    Cp1252,
+}
+
+/// Texto de unos bytes y su codificación; error si no son texto. Conserva el BOM.
+pub fn decode_text(bytes: Vec<u8>) -> io::Result<(String, Encoding)> {
+    let bad = |why: &str| io::Error::new(io::ErrorKind::InvalidData, why.to_string());
+    if let [a @ (0xff | 0xfe), b @ (0xff | 0xfe), ..] = bytes[..] {
+        if a != b && bytes.len() % 2 == 0 {
+            let little = a == 0xff;
+            let units: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|p| if little { u16::from_le_bytes(*p) } else { u16::from_be_bytes(*p) }).collect();
+            return String::from_utf16(&units).ok().filter(|t| !t.contains('\0')).map(|t| (t, Encoding::Utf16(little))).ok_or_else(|| bad("archivo binario"));
+        }
+    }
+    if is_probably_binary(&bytes) {
+        return Err(bad("archivo binario"));
+    }
+    String::from_utf8(bytes).map(|t| (t, Encoding::Utf8)).or_else(|e| {
+        let bytes = e.into_bytes();
+        // Ni un texto lleva caracteres de control ni Windows-1252 usa estos cinco
+        if bytes.iter().any(|b| matches!(b, 0..=8 | 0x0b | 0x0e..=0x1a | 0x1c..=0x1f | 0x7f | 0x81 | 0x8d | 0x8f | 0x90 | 0x9d)) {
+            return Err(bad("no es un archivo de texto"));
+        }
+        let text = bytes.iter().map(|b| if (0x80..=0x9f).contains(b) { CP1252[(b - 0x80) as usize] } else { *b as char }).collect();
+        Ok((text, Encoding::Cp1252))
+    })
+}
+
+fn to_cp1252(text: &str) -> Option<Vec<u8>> {
+    text.chars()
+        .map(|c| match c as u32 {
+            n @ (0..=0x7f | 0xa0..=0xff) => Some(n as u8),
+            _ => CP1252.iter().position(|x| *x == c).map(|i| 0x80 + i as u8),
+        })
+        .collect()
+}
+
+/// Aviso si `content` no cabe en la codificación del archivo y por eso se guarda en UTF-8.
+pub fn encoding_note(original: &TextFile, content: &str) -> &'static str {
+    if original.encoding == Encoding::Cp1252 && to_cp1252(content).is_none() {
+        "\n[AVISO]: el archivo era Windows-1252 y el texto nuevo lleva caracteres que no admite; se guardó en UTF-8."
+    } else {
+        ""
+    }
 }
 
 pub fn is_probably_binary(bytes: &[u8]) -> bool {
@@ -51,12 +105,7 @@ pub fn is_probably_binary(bytes: &[u8]) -> bool {
 }
 
 pub fn read_text(path: &Path) -> io::Result<TextFile> {
-    let bytes = fs::read(path)?;
-    if is_probably_binary(&bytes) {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "archivo binario"));
-    }
-    let mut text = String::from_utf8(bytes)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "no es UTF-8"))?;
+    let (mut text, encoding) = decode_text(fs::read(path)?)?;
     let bom = text.starts_with('\u{feff}');
     if bom {
         text.remove(0);
@@ -68,6 +117,7 @@ pub fn read_text(path: &Path) -> io::Result<TextFile> {
         content: text.replace("\r\n", "\n"),
         crlf,
         bom,
+        encoding,
     })
 }
 
@@ -78,12 +128,13 @@ pub fn encode_like(original: &TextFile, content: &str) -> Vec<u8> {
     } else {
         content.to_string()
     };
-    let mut out = Vec::with_capacity(body.len() + 3);
-    if original.bom {
-        out.extend_from_slice("\u{feff}".as_bytes());
+    let body = if original.bom { format!("\u{feff}{}", body) } else { body };
+    match original.encoding {
+        Encoding::Utf16(true) => body.encode_utf16().flat_map(u16::to_le_bytes).collect(),
+        Encoding::Utf16(false) => body.encode_utf16().flat_map(u16::to_be_bytes).collect(),
+        Encoding::Cp1252 => to_cp1252(&body).unwrap_or_else(|| body.into_bytes()),
+        Encoding::Utf8 => body.into_bytes(),
     }
-    out.extend_from_slice(body.as_bytes());
-    out
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -300,6 +351,34 @@ pub fn apply_search_replace(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_encodings_are_read_and_kept_when_saving() {
+        let dir = std::env::temp_dir().join(format!("oai-enc-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("a.txt");
+        let utf16 = |t: &str, le: bool| -> Vec<u8> { t.encode_utf16().flat_map(|u| if le { u.to_le_bytes() } else { u.to_be_bytes() }).collect() };
+        for (bytes, encoding) in [
+            (utf16("\u{feff}año 5 €\r\nfin\r\n", true), Encoding::Utf16(true)),
+            (utf16("\u{feff}año 5 €\r\nfin\r\n", false), Encoding::Utf16(false)),
+            (b"a\xf1o 5 \x80\r\nfin\r\n".to_vec(), Encoding::Cp1252),
+            ("año 5 €\r\nfin\r\n".as_bytes().to_vec(), Encoding::Utf8),
+        ] {
+            fs::write(&p, &bytes).unwrap();
+            let t = read_text(&p).unwrap();
+            assert_eq!((t.content.as_str(), t.encoding), ("año 5 €\nfin\n", encoding));
+            assert_eq!(encode_like(&t, &t.content), bytes, "{:?}", encoding);
+            // Lo que no cabe en Windows-1252 no se pierde: pasa a UTF-8 y se avisa
+            let (back, _) = decode_text(encode_like(&t, "→ año\n")).unwrap();
+            assert_eq!(back.trim_start_matches('\u{feff}'), "→ año\r\n");
+            assert_eq!(encoding_note(&t, "→").is_empty(), encoding != Encoding::Cp1252);
+        }
+        for binary in [&b"\x89PNG\r\n\x1a\n\0\0"[..], b"\xff\xfe\0\0a\0", b"\xe9\x01\x02"] {
+            fs::write(&p, binary).unwrap();
+            assert!(read_text(&p).is_err(), "{:?}", binary);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn rejects_empty_and_ambiguous_search() {

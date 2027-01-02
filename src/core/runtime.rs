@@ -784,7 +784,7 @@ impl<'a> AgentRunner<'a> {
     fn big_loss(&mut self, tool: &str, file: Option<&Path>, raw_args: &str) -> Option<String> {
         const BIG: usize = 150;
         let file = file.filter(|f| tool == "write_file" && !self.shrink_told.contains(*f))?;
-        let old = std::fs::read_to_string(file).ok()?.lines().count();
+        let old = crate::tools::fsutil::read_text(file).ok()?.content.lines().count();
         let new = serde_json::from_str::<Value>(raw_args).ok()?["content"].as_str()?.lines().count();
         if old < BIG || new * 2 >= old {
             return None;
